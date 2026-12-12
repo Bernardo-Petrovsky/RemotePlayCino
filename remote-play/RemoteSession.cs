@@ -32,6 +32,7 @@ internal sealed record AccessCode(byte[] Fingerprint, byte[] Secret)
 }
 
 internal enum ConnectionStage { Connecting, SendingRequest, AwaitingApproval, StartingVideo, Streaming }
+internal sealed class GuestAccessRejectedException(string message) : IOException(message);
 
 internal static class RemoteSession
 {
@@ -39,18 +40,29 @@ internal static class RemoteSession
     private static ReadOnlySpan<byte> Protocol => "SRP1"u8;
     private const int PingInterval = 32;
     private const long VideoProfileChanged = 0x53525031;
+    private const long GuestKicked = 0x53525032;
     // Over the internet the guest's input can stall for 2-3 s right after the video starts, so 2 s dropped working guests.
     private static readonly TimeSpan InputSilenceLimit = TimeSpan.FromSeconds(25);
     private static readonly Task NoProfileChange = Task.Delay(Timeout.InfiniteTimeSpan);
+    private static readonly SslApplicationProtocol GuestResumptionProtocol = new("remote-play/9");
+    private static readonly SslApplicationProtocol GuestMotionProtocol = new("remote-play/8");
+    private static readonly SslApplicationProtocol GuestPerformanceProtocol = new("remote-play/7");
     private static readonly SslApplicationProtocol DynamicVideoProtocol = new("remote-play/6");
     private static readonly SslApplicationProtocol SharedVideoProtocol = new("remote-play/5");
     private static readonly SslApplicationProtocol GuestProtocol = new("remote-play/4");
     private static readonly SslApplicationProtocol LatencyProtocol = new("remote-play/3");
     private static readonly SslApplicationProtocol LegacyProtocol = new("remote-play/1");
     private static readonly List<SslApplicationProtocol> ApplicationProtocols =
-        [DynamicVideoProtocol, SharedVideoProtocol, GuestProtocol, LatencyProtocol, new("remote-play/2"), LegacyProtocol];
+        [GuestResumptionProtocol, GuestMotionProtocol, GuestPerformanceProtocol, DynamicVideoProtocol,
+            SharedVideoProtocol, GuestProtocol, LatencyProtocol, new("remote-play/2"), LegacyProtocol];
 
-    private static bool SharesVideo(SslApplicationProtocol protocol) => protocol == DynamicVideoProtocol || protocol == SharedVideoProtocol;
+    private static bool SupportsMotion(SslApplicationProtocol protocol) =>
+        protocol == GuestMotionProtocol || protocol == GuestResumptionProtocol;
+    private static bool SupportsPerformance(SslApplicationProtocol protocol) =>
+        protocol == GuestPerformanceProtocol || SupportsMotion(protocol);
+    private static bool SupportsDynamicVideo(SslApplicationProtocol protocol) =>
+        SupportsPerformance(protocol) || protocol == DynamicVideoProtocol;
+    private static bool SharesVideo(SslApplicationProtocol protocol) => SupportsDynamicVideo(protocol) || protocol == SharedVideoProtocol;
     private static bool ManagesGuests(SslApplicationProtocol protocol) => SharesVideo(protocol) || protocol == GuestProtocol;
     private static bool UsesLowLatency(SslApplicationProtocol protocol) => ManagesGuests(protocol) || protocol == LatencyProtocol;
 
@@ -113,6 +125,7 @@ internal static class RemoteSession
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
         using var slots = new SemaphoreSlim(GuestSession.Limit, GuestSession.Limit);
         var sharedVideo = new SharedVideoHub();
+        var resumption = new GuestResumption();
         LocalVideoLimit? localLimit = options.LimitLocal1440 || options.Live is not null ? new LocalVideoLimit() : null;
         var sessions = new List<Task>();
         int ordinal = 0;
@@ -148,10 +161,10 @@ internal static class RemoteSession
                 await using (client)
                 using (var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token))
                 {
-                    LocalVideoLimit? guestLimit = client.NegotiatedApplicationProtocol == DynamicVideoProtocol &&
+                    LocalVideoLimit? guestLimit = SupportsDynamicVideo(client.NegotiatedApplicationProtocol) &&
                         client.RemoteEndPoint is IPEndPoint peer && IsLocalPeer(peer.Address, address) ? localLimit : null;
                     await ServeClientAsync(client, code, id, slots, padStatus, videoStatus, options, extrasStatus, guests,
-                        session, sharedVideo, guestLimit,
+                        session, sharedVideo, guestLimit, resumption,
                         client.RemoteEndPoint is IPEndPoint origin && IsLocalPeer(origin.Address, address) ? null : approve);
                 }
             }
@@ -172,9 +185,10 @@ internal static class RemoteSession
         return IPAddress.IsLoopback(peer) || peer.Equals(bound);
     }
 
-    private static async Task ServeClientAsync(QuicConnection client, AccessCode code, int id, SemaphoreSlim slots,
+    internal static async Task ServeClientAsync(QuicConnection client, AccessCode code, int id, SemaphoreSlim slots,
         Action<string> padStatus, Action<string> videoStatus, HostOptions options, Action<string> extras,
         Action<GuestSession, bool>? guests, CancellationTokenSource session, SharedVideoHub sharedVideo, LocalVideoLimit? localLimit,
+        GuestResumption resumption,
         Func<string, string, CancellationToken, Task<bool>>? approve = null)
     {
         CancellationToken stop = session.Token;
@@ -202,12 +216,21 @@ internal static class RemoteSession
             await input.ReadExactlyAsync(choice, handshake.Token);
             quality = Qualities.Decode(choice[0]);
         }
-        if (options.Live is null)
-            quality = Qualities.Limit(quality, options.BandwidthMbps, options.MaxFps);
+
         HostOptions initialOptions = options.Live?.Current.Options ?? options;
         string name = managed ? await ReadGuestNameAsync(input, handshake.Token) : "";
-        if (approve is not null && (options.Live is null || initialOptions.RequireApproval))
+        bool canResume = client.NegotiatedApplicationProtocol == GuestResumptionProtocol;
+        GuestDevices? resumedPermissions = null;
+        if (canResume)
         {
+            var provided = new byte[GuestResumption.TicketSize];
+            await input.ReadExactlyAsync(provided, handshake.Token);
+            resumedPermissions = resumption.Take(provided);
+        }
+        bool approvalPrompted = false;
+        if (approve is not null && resumedPermissions is null && (options.Live is null || initialOptions.RequireApproval))
+        {
+            approvalPrompted = true;
             // The host decides who comes in; the login timer is paused while it decides.
             handshake.CancelAfter(Timeout.InfiniteTimeSpan);
             string who = name.Length == 0 ? $"Invitado {id}" : name;
@@ -234,9 +257,14 @@ internal static class RemoteSession
         }
         initialOptions = options.Live?.Current.Options ?? options;
         var defaults = GuestDevices.Pad | (initialOptions.Input ? GuestDevices.Desktop : GuestDevices.None);
+        byte[]? ticket = canResume && (approvalPrompted || resumedPermissions.HasValue) ? GuestResumption.Issue() : null;
         var guest = new GuestSession(name.Length == 0 ? $"Invitado {id}" : name,
-            client.RemoteEndPoint.ToString() ?? "", defaults, (flags & SessionFlags.Input) != 0, managed, session,
-            supportsLiveVideo: client.NegotiatedApplicationProtocol == DynamicVideoProtocol, mousePriority: options.MousePriority);
+            client.RemoteEndPoint.ToString() ?? "", resumedPermissions is { } restored ? defaults & restored : defaults,
+            (flags & SessionFlags.Input) != 0, managed, session,
+            supportsLiveVideo: SupportsDynamicVideo(client.NegotiatedApplicationProtocol), mousePriority: options.MousePriority,
+            supportsPerformance: SupportsPerformance(client.NegotiatedApplicationProtocol),
+            approvalPrompted: approvalPrompted,
+            signalKick: () => client.CloseAsync(GuestKicked, CancellationToken.None).AsTask());
 
         var features = new FeatureStatus(extras);
         var idle = new IdleTracker(initialOptions.IdleMinutes,
@@ -247,14 +275,16 @@ internal static class RemoteSession
         bool joinedLimit = false;
         try
         {
-            options.Live?.Register(guest);
-            await input.WriteAsync(new byte[] { 1 }, completeWrites: !lowLatency, handshake.Token);
+            options.Live?.Register(guest, preservePermissions: resumedPermissions.HasValue);
+            byte[] reply = canResume ? [1, .. (ticket is null ? GuestResumption.EmptyTicket : ticket)] : [1];
+            await input.WriteAsync(reply, completeWrites: !lowLatency, handshake.Token);
             if (localLimit is not null)
             {
                 localLimit.Join();
                 joinedLimit = true;
             }
             handshake.CancelAfter(Timeout.InfiniteTimeSpan);
+            guest.MarkConnected();
             guests?.Invoke(guest, true);
             announced = true;
             if (modern && (flags & SessionFlags.Audio) != 0)
@@ -292,8 +322,9 @@ internal static class RemoteSession
             }
 
             await RunDuplexAsync(token => SendVideoAsync(client, modern, modern && (flags & SessionFlags.H264) != 0,
-                videoStatus, quality, options, lowLatency, shared, localLimit, token),
-                token => ReceivePadAsync(input, padStatus, token, idle, lowLatency, managed, guest), stop);
+                videoStatus, quality, options, lowLatency, shared, localLimit, guest, id, token),
+                token => ReceivePadAsync(input, padStatus, token, idle, lowLatency, managed, guest,
+                    SupportsMotion(client.NegotiatedApplicationProtocol)), stop);
         }
         finally
         {
@@ -305,18 +336,29 @@ internal static class RemoteSession
             features.Clear();
             await guest.Finish().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (announced)
+            {
+                if (ticket is not null)
+                    resumption.Remember(ticket, guest);
                 guests?.Invoke(guest, false);
+            }
             int previous = slots.Release();
             if ((options.Live?.Current.Options.LockOnDisconnect ?? options.LockOnDisconnect) && announced &&
                 previous == GuestSession.Limit - 1 && !stop.IsCancellationRequested)
-                HostActions.Lock();
+            {
+                // A guest that comes straight back (connection renewal) must not lock the host.
+                await Task.Delay(8000, CancellationToken.None);
+                if (!stop.IsCancellationRequested && slots.CurrentCount == GuestSession.Limit)
+                    HostActions.Lock();
+            }
         }
     }
 
     private static async Task SendVideoAsync(QuicConnection client, bool modern, bool wantsH264,
         Action<string> status, VideoQuality quality, HostOptions options, bool lowLatency,
-        SharedVideoHub? shared, LocalVideoLimit? localLimit, CancellationToken stop)
+        SharedVideoHub? shared, LocalVideoLimit? localLimit, GuestSession guest, int guestId, CancellationToken stop)
     {
+        using var awake = SessionPower.Acquire("anfitrión");
+        var recovery = new VideoRecoveryBudget();
         do
         {
             LiveHostSettings.State? settings = options.Live?.Current;
@@ -325,12 +367,19 @@ internal static class RemoteSession
             VideoQuality effective = EffectiveVideo(quality, current, wantsH264, local is { Limited: true });
             await using var video = await client.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, stop);
             using var segment = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            long started = Stopwatch.GetTimestamp();
+            guest.SetVideoProfile(quality, effective);
+            ConnectionLog.Note($"Anfitrión · invitado {guestId}, canal de video {video.Id}; {effective.Width}x{effective.Height}, " +
+                $"{effective.Fps} FPS, {effective.Mbps} Mbps; solicitado={quality.Fps} FPS; límite anfitrión={current.MaxFps} FPS; " +
+                $"protocolo={client.NegotiatedApplicationProtocol}; telemetría del visor={guest.SupportsPerformance}.");
             Task send = VideoFeed.SendAsync(video, modern, wantsH264, status, segment.Token, effective,
-                current.Encoder, current.Display, lowLatency, shared);
+                current.Encoder, current.Display, lowLatency, shared, SupportsDynamicVideo(client.NegotiatedApplicationProtocol)
+                    ? () => video.Abort(QuicAbortDirection.Write, VideoProfileChanged) : null,
+                guest.TrackSentFrames, guest.RecordSentFrame, current.Capture);
             bool switching = false;
             try
             {
-                while (!send.IsCompleted && client.NegotiatedApplicationProtocol == DynamicVideoProtocol &&
+                while (!send.IsCompleted && SupportsDynamicVideo(client.NegotiatedApplicationProtocol) &&
                     (settings is not null || local is not null))
                 {
                     Task changedVideo = settings?.VideoChanged ?? NoProfileChange;
@@ -341,7 +390,8 @@ internal static class RemoteSession
                     HostOptions updated = settings?.Options ?? options;
                     local = localLimit?.Snapshot();
                     VideoQuality next = EffectiveVideo(quality, updated, wantsH264, local is { Limited: true });
-                    if (next != effective || updated.Encoder != current.Encoder || updated.Display != current.Display)
+                    if (next != effective || updated.Encoder != current.Encoder || updated.Display != current.Display ||
+                        updated.Capture != current.Capture)
                     {
                         video.Abort(QuicAbortDirection.Write, VideoProfileChanged);
                         switching = true;
@@ -353,6 +403,22 @@ internal static class RemoteSession
                     await send;
                     return;
                 }
+            }
+            catch (Exception ex) when (ex is VideoSendStalledException or VideoCaptureInterruptedException &&
+                SupportsDynamicVideo(client.NegotiatedApplicationProtocol) && !stop.IsCancellationRequested)
+            {
+                bool sendStalled = ex is VideoSendStalledException;
+                if (!recovery.TryRecover(Stopwatch.GetElapsedTime(started), sendStalled))
+                {
+                    if (sendStalled)
+                        ConnectionLog.Note($"Anfitrión · invitado {guestId}: el siguiente canal de video tampoco avanzó; se cierra la conexión QUIC.");
+                    throw;
+                }
+                video.Abort(QuicAbortDirection.Write, VideoProfileChanged);
+                PerformanceMetrics.VideoRestart();
+                string reason = sendStalled ? "envío QUIC bloqueado" : "captura FFmpeg interrumpida";
+                ConnectionLog.Note($"Anfitrión · {reason}: reemplazando solo el canal de video ({recovery.Attempts}/3), " +
+                    $"sin cambiar {effective.Width}x{effective.Height}, {effective.Fps} FPS ni {effective.Mbps} Mbps.");
             }
             finally
             {
@@ -398,10 +464,22 @@ internal static class RemoteSession
             Volatile.Write(ref stage, (int)current);
             progress?.Invoke(current);
         }
+        using var diagnostic = options.DiagnosticDirectory is { } directory ? new ClientQuicDiagnostics(directory) : null;
+        if (diagnostic is not null)
+        {
+            var originalStatus = options.NetworkStatus;
+            options = options with { NetworkStatus = (milliseconds, pad, devices) =>
+            {
+                diagnostic.ObserveRtt(milliseconds);
+                originalStatus?.Invoke(milliseconds, pad, devices);
+            }};
+        }
+        string outcome = "interrumpida";
         try
         {
             await ConnectCoreAsync(host, port, code, connected, onFrame, pollPad, stop, videoStatus,
                 options, extrasStatus, Report);
+            outcome = "finalizada";
         }
         catch (Exception ex) when (!stop.IsCancellationRequested && ex is OperationCanceledException or
             QuicException { QuicError: QuicError.ConnectionTimeout or QuicError.ConnectionIdle })
@@ -417,10 +495,24 @@ internal static class RemoteSession
             };
             throw new TimeoutException(message, ex);
         }
+        catch (QuicException ex) when (!stop.IsCancellationRequested && ex.ApplicationErrorCode == GuestKicked)
+        {
+            ConnectionLog.Write("Cliente", "Expulsado por el anfitrión", ex);
+            throw new GuestAccessRejectedException("El anfitrión te expulsó de la sesión.");
+        }
         catch (QuicException ex) when (!stop.IsCancellationRequested && ex.QuicError == QuicError.StreamAborted)
         {
             ConnectionLog.Write("Cliente", ((ConnectionStage)Volatile.Read(ref stage)).ToString(), ex);
             throw new IOException($"El anfitrión cerró un canal de la sesión (código {ex.ApplicationErrorCode}). Revisa el motivo en el anfitrión.", ex);
+        }
+        catch (Exception ex) when (!stop.IsCancellationRequested)
+        {
+            ConnectionLog.Write("Cliente", ((ConnectionStage)Volatile.Read(ref stage)).ToString(), ex);
+            throw;
+        }
+        finally
+        {
+            diagnostic?.Finish((ConnectionStage)Volatile.Read(ref stage), stop.IsCancellationRequested ? "desconectada" : outcome);
         }
     }
 
@@ -433,7 +525,7 @@ internal static class RemoteSession
         progress(ConnectionStage.Connecting);
         using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stop);
         handshake.CancelAfter(TimeSpan.FromSeconds(8));
-        await using var client = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        QuicConnection client = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
         {
             RemoteEndPoint = new IPEndPoint(host, port),
             DefaultCloseErrorCode = 0,
@@ -450,104 +542,137 @@ internal static class RemoteSession
                         certificate.GetCertHash(HashAlgorithmName.SHA256), code.Fingerprint)
             }
         }, handshake.Token);
-        progress(ConnectionStage.SendingRequest);
-        await using var input = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, handshake.Token);
-        bool modern = client.NegotiatedApplicationProtocol != LegacyProtocol;
-        bool managed = ManagesGuests(client.NegotiatedApplicationProtocol);
-        bool lowLatency = UsesLowLatency(client.NegotiatedApplicationProtocol);
-        bool wantsAudio = modern && options.Audio;
-        bool wantsQuality = modern && VideoFeed.HasFFmpeg && options.Quality != Qualities.DefaultCode &&
-            options.Quality is >= 0 and < 256;
-        bool wantsInput = modern && options.Input is not null && (managed || options.SendDesktopInput);
-        byte flags = (byte)((VideoFeed.HasFFmpeg ? SessionFlags.H264 : 0) |
-            (wantsAudio ? SessionFlags.Audio : 0) | (wantsInput ? SessionFlags.Input : 0) |
-            (wantsQuality ? SessionFlags.Quality : 0));
-        byte[] login = modern ? [.. Protocol, .. code.Secret, flags] : [.. Protocol, .. code.Secret];
-        if (wantsQuality)
-            login = [.. login, (byte)options.Quality];
-        if (managed)
-        {
-            byte[] name = GuestSession.EncodeName(options.GuestName);
-            login = [.. login, (byte)name.Length, .. name];
-        }
-        await input.WriteAsync(login, handshake.Token);
-        var reply = new byte[1];
-        handshake.CancelAfter(TimeSpan.FromSeconds(45)); // The host may be asking its owner to admit this guest.
-        progress(ConnectionStage.AwaitingApproval);
-        await input.ReadExactlyAsync(reply, handshake.Token);
-        if (reply[0] == 3)
-            throw new IOException("El anfitrión no admitió tu conexión.");
-        if (reply[0] == 2)
-            throw new IOException("La sesión del anfitrión alcanzó el límite de invitados.");
-        if (reply[0] != 1)
-            throw new AuthenticationException("El anfitrión rechazó el código de acceso.");
-        handshake.CancelAfter(Timeout.InfiniteTimeSpan);
-        progress(ConnectionStage.StartingVideo);
-
-        var features = new FeatureStatus(extrasStatus ?? (_ => { }));
-        using var side = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        var sideTasks = new List<Task>();
+        QuicStream input = null!;
+        bool failed = false;
         try
         {
-            if (lowLatency)
+            progress(ConnectionStage.SendingRequest);
+            input = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, handshake.Token);
+            bool modern = client.NegotiatedApplicationProtocol != LegacyProtocol;
+            bool managed = ManagesGuests(client.NegotiatedApplicationProtocol);
+            bool lowLatency = UsesLowLatency(client.NegotiatedApplicationProtocol);
+            bool wantsAudio = modern && options.Audio;
+            bool motion = SupportsMotion(client.NegotiatedApplicationProtocol);
+            RumbleGovernor? governor = motion && options.Rumble is { } rumble
+                ? new RumbleGovernor(rumble, TimeSpan.FromSeconds(2), () => Environment.TickCount64) : null;
+            bool wantsQuality = modern && VideoFeed.HasFFmpeg && options.Quality != Qualities.DefaultCode &&
+                options.Quality is >= 0 and < 256;
+            bool wantsInput = modern && options.Input is not null && (managed || options.SendDesktopInput);
+            byte flags = (byte)((VideoFeed.HasFFmpeg ? SessionFlags.H264 : 0) |
+                (wantsAudio ? SessionFlags.Audio : 0) | (wantsInput ? SessionFlags.Input : 0) |
+                (wantsQuality ? SessionFlags.Quality : 0));
+            byte[] login = modern ? [.. Protocol, .. code.Secret, flags] : [.. Protocol, .. code.Secret];
+            if (wantsQuality)
+                login = [.. login, (byte)options.Quality];
+            if (managed)
             {
-                Action<double, bool, GuestDevices?> report = options.NetworkStatus ?? ((_, _, _) => { });
-                sideTasks.Add(RunSideAsync(() => ReadLatencyAsync(input, report, managed, side.Token),
-                    _ => report(double.NaN, false, null), side.Token));
+                byte[] name = GuestSession.EncodeName(options.GuestName);
+                login = [.. login, (byte)name.Length, .. name];
             }
-            if (wantsInput && options.Input is { } queue)
+            bool canResume = client.NegotiatedApplicationProtocol == GuestResumptionProtocol;
+            if (canResume)
+                login = [.. login, .. (options.Resume?.Ticket ?? GuestResumption.EmptyTicket.ToArray())];
+            await input.WriteAsync(login, handshake.Token);
+            var reply = new byte[1];
+            handshake.CancelAfter(TimeSpan.FromSeconds(45)); // The host may be asking its owner to admit this guest.
+            progress(ConnectionStage.AwaitingApproval);
+            await input.ReadExactlyAsync(reply, handshake.Token);
+            if (reply[0] == 3)
+                throw new GuestAccessRejectedException("El anfitrión no admitió tu conexión.");
+            if (reply[0] == 2)
+                throw new IOException("La sesión del anfitrión alcanzó el límite de invitados.");
+            if (reply[0] != 1)
+                throw new AuthenticationException("El anfitrión rechazó el código de acceso.");
+            if (canResume)
             {
-                QuicStream remote = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, stop);
-                sideTasks.Add(Task.Run(async () =>
-                {
-                    await using (remote)
-                        await RunSideAsync(() => InputFeed.ClientAsync(remote, queue.Reader,
-                            text => features.Set("input", text), side.Token, options.InputState, managed),
-                            text => features.Set("input", text), side.Token);
-                }, CancellationToken.None)); // The delegate owns and disposes the stream even on cancellation.
+                var ticket = new byte[GuestResumption.TicketSize];
+                await input.ReadExactlyAsync(ticket, handshake.Token);
+                if (options.Resume is { } resume)
+                    resume.Ticket = ticket;
             }
+            handshake.CancelAfter(Timeout.InfiniteTimeSpan);
+            progress(ConnectionStage.StartingVideo);
 
-            bool highFrameRate = wantsQuality && Qualities.Decode(options.Quality).Fps > 60;
-            await RunDuplexAsync(token => ReceiveVideoAsync(client, modern, wantsAudio, options.Decoder,
-                    highFrameRate, () =>
+            var features = new FeatureStatus(extrasStatus ?? (_ => { }));
+            using var side = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            var sideTasks = new List<Task>();
+            try
+            {
+                if (lowLatency)
+                {
+                    Action<double, bool, GuestDevices?> report = options.NetworkStatus ?? ((_, _, _) => { });
+                    sideTasks.Add(RunSideAsync(() => ReadLatencyAsync(input, report, managed, motion, governor is null ? null : governor.Update, side.Token),
+                        _ => report(double.NaN, false, null), side.Token));
+                    if (governor is not null)
+                        sideTasks.Add(Task.Run(() => TickRumbleAsync(governor, side.Token), CancellationToken.None));
+                }
+                if (wantsInput && options.Input is { } queue)
+                {
+                    QuicStream remote = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, stop);
+                    sideTasks.Add(Task.Run(async () =>
                     {
-                        progress(ConnectionStage.Streaming);
-                        connected();
-                    }, onFrame, videoStatus ?? (_ => { }), features, sideTasks, token),
-                token => SendPadAsync(input, pollPad, token, lowLatency, managed), stop);
+                        await using (remote)
+                            await RunSideAsync(() => InputFeed.ClientAsync(remote, queue.Reader,
+                                text => features.Set("input", text), side.Token, options.InputState, managed),
+                                text => features.Set("input", text), side.Token);
+                    }, CancellationToken.None)); // The delegate owns and disposes the stream even on cancellation.
+                }
+
+                bool highFrameRate = wantsQuality && Qualities.Decode(options.Quality).Fps > 60;
+                await RunDuplexAsync(token => ReceiveVideoAsync(client, modern, wantsAudio, options.Decoder,
+                        highFrameRate, () =>
+                        {
+                            progress(ConnectionStage.Streaming);
+                            connected();
+                        }, onFrame, videoStatus ?? (_ => { }), features, sideTasks, token, options.AudioLevel),
+                    token => SendPadAsync(input, pollPad, token, lowLatency, managed,
+                        SupportsPerformance(client.NegotiatedApplicationProtocol) ? options.Performance : null,
+                        motion, options.PollMotion, options.PollIdentity), stop, waitForVideoCleanup: true);
+            }
+            finally
+            {
+                await side.CancelAsync();
+                await Task.WhenAll(sideTasks).WaitAsync(TeardownLimit).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                features.Clear();
+                governor?.Update(0, 0);
+            }
+        }
+        catch
+        {
+            failed = !stop.IsCancellationRequested;
+            throw;
         }
         finally
         {
-            await side.CancelAsync();
-            await Task.WhenAll(sideTasks).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            features.Clear();
+            await ReleaseAsync(failed, input, client);
         }
     }
 
     private static async Task ReceiveVideoAsync(QuicConnection client, bool modern, bool audio, VideoDecoder decoder,
         bool highFrameRate, Action connected,
         Action<VideoFrame> onFrame, Action<string> videoStatus, FeatureStatus features, List<Task> sideTasks,
-        CancellationToken stop)
+        CancellationToken stop, ClientAudioLevel? audioLevel = null)
     {
+        using var awake = SessionPower.Acquire("cliente");
         do
         {
             try
             {
                 await ReceiveVideoStreamAsync(client, modern, audio, decoder, highFrameRate, connected, onFrame,
-                    videoStatus, features, sideTasks, stop);
+                    videoStatus, features, sideTasks, stop, audioLevel);
                 return;
             }
-            catch (QuicException ex) when (client.NegotiatedApplicationProtocol == DynamicVideoProtocol &&
+            catch (QuicException ex) when (SupportsDynamicVideo(client.NegotiatedApplicationProtocol) &&
                 ex.QuicError == QuicError.StreamAborted && ex.ApplicationErrorCode == VideoProfileChanged && !stop.IsCancellationRequested)
             {
-                Trace.Note("Se reemplazó el canal de video por un cambio de FPS.");
+                ConnectionLog.Note("Cliente · canal de video reemplazado; reiniciando el decodificador para recuperar la imagen.");
             }
         } while (!stop.IsCancellationRequested);
     }
 
     private static async Task ReceiveVideoStreamAsync(QuicConnection client, bool modern, bool audio, VideoDecoder decoder,
         bool highFrameRate, Action connected, Action<VideoFrame> onFrame, Action<string> videoStatus,
-        FeatureStatus features, List<Task> sideTasks, CancellationToken stop)
+        FeatureStatus features, List<Task> sideTasks, CancellationToken stop, ClientAudioLevel? audioLevel)
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(stop);
         startup.CancelAfter(TimeSpan.FromSeconds(audio ? 20 : 8));
@@ -578,7 +703,7 @@ internal static class RemoteSession
                     {
                         await using (next)
                             await RunSideAsync(() => AudioFeed.ReceiveAsync(next,
-                                text => features.Set("audio", text), stop),
+                                text => features.Set("audio", text), stop, audioLevel),
                                 text => features.Set("audio", text), stop);
                     }, CancellationToken.None)); // The delegate owns and disposes the stream even on cancellation.
                 }
@@ -593,13 +718,40 @@ internal static class RemoteSession
             connected();
             bool lowLatency = UsesLowLatency(client.NegotiatedApplicationProtocol);
             bool shared = SharesVideo(client.NegotiatedApplicationProtocol);
-            await VideoFeed.ReceiveAsync(video, modern, videoStatus, onFrame, stop, first, decoder, highFrameRate, lowLatency, shared);
+            await VideoStreamLifetime.ReceiveAsync(video.ReadsClosed,
+                token => VideoFeed.ReceiveAsync(video, modern, videoStatus, onFrame, token, first, decoder, highFrameRate, lowLatency, shared), stop);
         }
         finally
         {
             if (video is not null)
-                await video.DisposeAsync();
+                await DisposeBoundedAsync(video);
         }
+    }
+
+    // Closing a QUIC stream or connection on a dead path waits for the peer until msquic gives up (about 30 s).
+    private static readonly TimeSpan TeardownLimit = TimeSpan.FromSeconds(3);
+
+    private static async Task ReleaseAsync(bool background, params IAsyncDisposable?[] items)
+    {
+        Task all = Task.WhenAll(items.Where(item => item is not null).Select(async item =>
+        {
+            try { await item!.DisposeAsync(); }
+            catch (Exception) { /* The connection is already gone. */ }
+        }));
+        if (background)
+            return; // Failed session: let it close by itself while the next attempt starts.
+        try { await all.WaitAsync(TeardownLimit); }
+        catch (TimeoutException) { /* Keep closing in the background. */ }
+    }
+
+    private static async Task DisposeBoundedAsync(IAsyncDisposable item)
+    {
+        Task dispose = Task.Run(async () =>
+        {
+            try { await item.DisposeAsync(); }
+            catch (Exception) { /* The stream is already gone. */ }
+        });
+        await Task.WhenAny(dispose, Task.Delay(TeardownLimit));
     }
 
     private static void CheckQuic()
@@ -610,7 +762,7 @@ internal static class RemoteSession
 
     // Closing either stream ends the session and releases the virtual controller.
     private static async Task RunDuplexAsync(Func<CancellationToken, Task> readOrWrite,
-        Func<CancellationToken, Task> otherDirection, CancellationToken stop)
+        Func<CancellationToken, Task> otherDirection, CancellationToken stop, bool waitForVideoCleanup = false)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop);
         Task first = readOrWrite(linked.Token);
@@ -623,15 +775,20 @@ internal static class RemoteSession
         finally
         {
             await linked.CancelAsync();
-            await Task.WhenAll(first, second).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (waitForVideoCleanup)
+                await first.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(first, second).WaitAsync(TeardownLimit).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
-    private static async Task SendPadAsync(Stream stream, Func<PadState?> poll, CancellationToken stop, bool lowLatency, bool managed)
+    internal static async Task SendPadAsync(Stream stream, Func<PadState?> poll, CancellationToken stop, bool lowLatency, bool managed,
+        Func<GuestPerformance?>? performance, bool motion = false, Func<MotionSample?>? pollMotion = null,
+        Func<PadIdentity?>? pollIdentity = null)
     {
         using var timer = new InputPollTimer(managed);
-        var packet = new byte[PadState.PacketSize + (lowLatency ? sizeof(long) : 0)];
+        var packet = new byte[PadWire.ClientPacketSize(lowLatency, motion)];
         int counter = 0;
+        GuestPerformance? lastReported = null;
         do
         {
             PadState.Write(packet, poll());
@@ -639,44 +796,80 @@ internal static class RemoteSession
             {
                 // A timestamp is echoed on the same authenticated stream independently of the controller state.
                 long stamp = counter == 0 ? Stopwatch.GetTimestamp() : 0;
+                if (counter == 1 && performance?.Invoke() is { IsFresh: true } sample && !ReferenceEquals(sample, lastReported))
+                {
+                    stamp = sample.Encode();
+                    lastReported = sample;
+                }
                 BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(PadState.PacketSize), stamp);
                 counter = (counter + 1) % PingInterval;
             }
+            if (motion)
+                PadWire.WriteMotionBlock(packet.AsSpan(PadState.PacketSize + sizeof(long)), pollMotion?.Invoke(), pollIdentity?.Invoke());
             await stream.WriteAsync(packet, stop);
         } while (await timer.WaitAsync(stop));
     }
 
-    private static async Task ReadLatencyAsync(Stream stream, Action<double, bool, GuestDevices?> report, bool managed,
-        CancellationToken stop)
+    private static async Task TickRumbleAsync(RumbleGovernor governor, CancellationToken stop)
     {
-        var ping = new byte[sizeof(long) + 1];
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+            while (await timer.WaitForNextTickAsync(stop))
+                governor.Tick();
+        }
+        catch (OperationCanceledException) { /* The session is closing. */ }
+    }
+
+    private static async Task ReadLatencyAsync(Stream stream, Action<double, bool, GuestDevices?> report, bool managed,
+        bool motors, Action<byte, byte>? onMotors, CancellationToken stop)
+    {
+        var reply = new byte[PadWire.HostReplySize(motors)];
         while (!stop.IsCancellationRequested)
         {
-            await stream.ReadExactlyAsync(ping, stop);
-            long sent = BinaryPrimitives.ReadInt64LittleEndian(ping);
+            await stream.ReadExactlyAsync(reply, stop);
+            (long sent, GuestDevices devices, byte left, byte right) = PadWire.ReadReply(reply);
+            if (motors)
+                onMotors?.Invoke(left, right);
             long received = Stopwatch.GetTimestamp();
             if (sent > 0 && sent <= received && Stopwatch.GetElapsedTime(sent, received).TotalSeconds <= 5)
             {
-                var devices = (GuestDevices)ping[sizeof(long)];
                 report(Stopwatch.GetElapsedTime(sent, received).TotalMilliseconds, devices.HasFlag(GuestDevices.Pad),
                     managed ? devices & GuestDevices.Desktop : null);
             }
         }
     }
 
-    private static async Task ReceivePadAsync(Stream stream, Action<string> status, CancellationToken stop,
-        IdleTracker idle, bool lowLatency, bool managed, GuestSession guest)
+    internal static async Task ReceivePadAsync(Stream stream, Action<string> status, CancellationToken stop,
+        IdleTracker idle, bool lowLatency, bool managed, GuestSession guest, bool motion, MotionBridge? bridge = null)
     {
+        bridge ??= MotionBridge.Shared;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        var packet = new byte[PadState.PacketSize + (lowLatency ? sizeof(long) : 0)];
-        byte[]? ping = lowLatency ? new byte[sizeof(long) + 1] : null;
+        var packet = new byte[PadWire.ClientPacketSize(lowLatency, motion)];
+        byte[]? ping = lowLatency ? new byte[PadWire.HostReplySize(motion)] : null;
+        // The echo reply and the vibration frames share the stream, so their writes are serialized.
+        using var writeGate = new SemaphoreSlim(1, 1);
+        VibrationRelay? relay = motion ? new VibrationRelay() : null;
+        PadIdentity? lastIdentity = null;
+        var identityAge = Stopwatch.StartNew();
+        using var relayStop = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        Task relayTask = relay is null ? Task.CompletedTask : Task.Run(() => relay.RunAsync(async (left, right, token) =>
+        {
+            var frame = new byte[PadWire.HostReplySize(true)];
+            PadWire.WriteReply(frame, 0, GuestDevices.None, left, right);
+            await writeGate.WaitAsync(token);
+            try { await stream.WriteAsync(frame, token); }
+            finally { writeGate.Release(); }
+        }, relayStop.Token), CancellationToken.None);
         VirtualPad? output = null;
         PadState? previous = null;
         bool driverFailed = false;
         var silence = Stopwatch.StartNew();
         long received = 0;
         lock (guest.Gate)
+        {
             guest.Revoked += Revoke;
+        }
         try
         {
             while (true)
@@ -691,21 +884,40 @@ internal static class RemoteSession
                 if (idle.Expired)
                     throw new IOException("El invitado estuvo inactivo demasiado tiempo.");
                 PadState? state = PadState.Read(packet);
-                bool echo = ping is not null && BinaryPrimitives.ReadInt64LittleEndian(packet.AsSpan(PadState.PacketSize)) != 0;
+                MotionSample? movement = motion ? MotionSample.Read(packet.AsSpan(PadState.PacketSize + sizeof(long))) : null;
+                PadIdentity? identity = motion ? PadWire.ReadIdentity(packet.AsSpan(PadState.PacketSize + sizeof(long))) : null;
+                long stamp = ping is null ? 0 : BinaryPrimitives.ReadInt64LittleEndian(packet.AsSpan(PadState.PacketSize));
+                bool echo = stamp > 0 || (stamp < 0 && !guest.SupportsPerformance);
+                if (stamp < 0 && guest.SupportsPerformance && GuestPerformance.Decode(stamp) is { } sample)
+                    guest.ReportPerformance(sample);
                 lock (guest.Gate)
                 {
-                    UpdatePad(guest.Permissions.HasFlag(GuestDevices.Pad) ? state : null);
+                    PadState? allowed = guest.Permissions.HasFlag(GuestDevices.Pad) ? state : null;
+                    UpdatePad(allowed);
+                    if (movement is { } reading && output is not null && output.Slot is >= 0 and var slot)
+                        bridge.Send(slot, reading);
+                    if (identity is { } kind && output is not null && output.Slot is >= 0 and var identitySlot &&
+                        (lastIdentity != kind || identityAge.ElapsedMilliseconds >= 1000))
+                    {
+                        bridge.SendIdentity(identitySlot, kind);
+                        identityAge.Restart();
+                    }
+                    lastIdentity = identity;
                     if (echo && ping is not null)
                     {
-                        packet.AsSpan(PadState.PacketSize).CopyTo(ping);
                         GuestDevices active = output is not null ? GuestDevices.Pad : GuestDevices.None;
                         if (managed && guest.InputConnected)
                             active |= guest.EffectiveDesktopPermissions;
-                        ping[sizeof(long)] = (byte)active;
+                        (byte left, byte right) = relay?.Current ?? ((byte)0, (byte)0);
+                        PadWire.WriteReply(ping, stamp, active, left, right);
                     }
                 }
                 if (echo && ping is not null)
-                    await stream.WriteAsync(ping, deadline.Token);
+                {
+                    await writeGate.WaitAsync(deadline.Token);
+                    try { await stream.WriteAsync(ping, deadline.Token); }
+                    finally { writeGate.Release(); }
+                }
             }
         }
         catch (OperationCanceledException ex) when (!stop.IsCancellationRequested)
@@ -720,13 +932,21 @@ internal static class RemoteSession
                 guest.Revoked -= Revoke;
                 ReleasePad();
             }
+            await relayStop.CancelAsync();
+            await relayTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
         void Revoke(GuestDevices revoked)
         {
             if (!revoked.HasFlag(GuestDevices.Pad))
                 return;
+            ResetPad();
+        }
+
+        void ResetPad()
+        {
             previous = null;
+            lastIdentity = null;
             driverFailed = false;
             ReleasePad();
         }
@@ -735,6 +955,7 @@ internal static class RemoteSession
         {
             VirtualPad? detached = output;
             output = null;
+            relay?.Set(0, 0);
             try { detached?.Dispose(); }
             catch (Exception ex) { Trace.Note($"Error al liberar el mando: {ex.Message}"); }
         }
@@ -743,8 +964,8 @@ internal static class RemoteSession
         {
             if (state == previous)
                 return;
+            if (state != previous) idle.Touch();
             previous = state;
-            idle.Touch();
             if (state is null)
             {
                 ReleasePad();
@@ -758,6 +979,8 @@ internal static class RemoteSession
                     if (output is null)
                     {
                         output = new VirtualPad();
+                        if (relay is not null)
+                            output.Vibration += relay.Set;
                         status("Mando Xbox 360 virtual conectado");
                     }
                     output.Update(state.Value);

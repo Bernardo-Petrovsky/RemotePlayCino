@@ -1,10 +1,12 @@
 using System.Drawing.Drawing2D;
+using System.Diagnostics;
 
 namespace RemotePlay;
 
 internal sealed partial class RemotePlayForm
 {
-    private readonly Dictionary<GuestSession, Control> guestCards = [];
+    private sealed record GuestCard(Control Root, Label Duration, Label Performance, Label Profile);
+    private readonly Dictionary<GuestSession, GuestCard> guestCards = [];
     private readonly FlowLayoutPanel guestList = new()
     {
         Dock = DockStyle.Fill, AutoScroll = true, FlowDirection = FlowDirection.TopDown,
@@ -27,12 +29,17 @@ internal sealed partial class RemotePlayForm
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         panel.Controls.Add(Heading("Invitados"), 0, 0);
-        panel.Controls.Add(guestCount, 0, 1);
+        var modes = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
+        modes.Controls.Add(guestCount);
+        // Each guest's controller is a virtual Xbox pad: XInput for players 1-4, NextSync reads 5-8 from the xusb driver.
+        modes.Controls.Add(new Label { Text = "Mandos de invitados: Xbox virtual", AutoSize = true, ForeColor = Muted, Padding = new Padding(12,6,0,0) });
+        panel.Controls.Add(modes, 0, 1);
+        Smooth(guestList);
         guestList.Controls.Add(emptyGuests);
         guestList.SizeChanged += (_, _) =>
         {
-            foreach (Control card in guestCards.Values)
-                card.Width = GuestCardWidth();
+            foreach (GuestCard card in guestCards.Values)
+                card.Root.Width = GuestCardWidth();
             emptyGuests.MaximumSize = new Size(GuestCardWidth(), 0);
         };
         panel.Controls.Add(guestList, 0, 2);
@@ -46,21 +53,25 @@ internal sealed partial class RemotePlayForm
     {
         if (connected && !guestCards.ContainsKey(guest))
         {
-            Control card = CreateGuestCard(guest);
+            GuestCard card = CreateGuestCard(guest);
             guestCards.Add(guest, card);
-            guestList.Controls.Add(card);
+            guestList.Controls.Add(card.Root);
+            if (!guest.ApprovalPrompted && !closing && hostStop?.IsCancellationRequested != true)
+                playHostNotice(HostNotice.JoinRequest);
         }
-        else if (!connected && guestCards.Remove(guest, out Control? card))
+        else if (!connected && guestCards.Remove(guest, out GuestCard? card))
         {
-            guestList.Controls.Remove(card);
-            card.Dispose();
+            guestList.Controls.Remove(card.Root);
+            card.Root.Dispose();
+            if (!closing && hostStop?.IsCancellationRequested != true)
+                playHostNotice(guest.WasKicked ? HostNotice.Expelled : HostNotice.Disconnected);
         }
         RefreshGuestCount();
     }
 
     private void ClearGuests()
     {
-        foreach (Control card in guestCards.Values)
+        foreach (Control card in guestCards.Values.Select(guestCard => guestCard.Root))
         {
             guestList.Controls.Remove(card);
             card.Dispose();
@@ -81,14 +92,45 @@ internal sealed partial class RemotePlayForm
         }
     }
 
-    private Control CreateGuestCard(GuestSession guest)
+    private void RefreshGuestPerformance()
     {
-        var card = new TableLayoutPanel
+        foreach ((GuestSession guest, GuestCard card) in guestCards)
+            UpdateGuestPerformance(guest, card, guest.TakeSentFps(fpsInterval.Elapsed));
+    }
+
+    private static void UpdateGuestPerformance(GuestSession guest, GuestCard card, double? sentFps = null)
+    {
+        TimeSpan connected = guest.ConnectedAt == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(guest.ConnectedAt);
+        card.Duration.Text = $"Tiempo conectado · {(long)connected.TotalHours:00}:{connected.Minutes:00}:{connected.Seconds:00}";
+        GuestPerformance? sample = guest.Performance;
+        string network = guest.SupportsPerformance ? "Red sin muestra" : "Red no reportada";
+        if (sample?.RttMs is { } ms)
+            network = $"Red {ms:0.0} ms";
+        else if (guest.LastLatency?.RttMs is { } previous)
+            network = $"Red {previous:0.0} ms (última)";
+        string videoRate = sample is not null ? $"{sample.Fps:0} FPS"
+            : sentFps is { } sent ? $"{sent:0} FPS enviados" : "FPS —";
+        card.Performance.Text = $"{network} · {videoRate}";
+
+        if (guest.VideoProfile is { } profile)
         {
-            ColumnCount = 1, RowCount = 3, Width = GuestCardWidth(), Height = 128,
+            var effective = profile.Effective;
+            string requested = profile.Requested.Fps != effective.Fps ? $" · pidió {profile.Requested.Fps} FPS" : "";
+            card.Profile.Text = $"Perfil {effective.Height}p · {effective.Fps} FPS · {effective.Mbps} Mbps{requested}";
+        }
+    }
+
+    private GuestCard CreateGuestCard(GuestSession guest)
+    {
+        var card = Smooth(new TableLayoutPanel
+        {
+            ColumnCount = 1, RowCount = 6, Width = GuestCardWidth(), Height = 194,
             Margin = new Padding(0, 10, 0, 0), Padding = new Padding(10), BackColor = Background
-        };
+        });
         card.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
         card.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         card.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -114,6 +156,12 @@ internal sealed partial class RemotePlayForm
         var online = new Label { Text = $"Conectado · {guest.Endpoint}", ForeColor = Accent, AutoSize = true, Margin = Padding.Empty };
         identity.Controls.Add(online, 1, 1);
         card.Controls.Add(identity, 0, 0);
+        var duration = new Label { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var performance = new Label { Dock = DockStyle.Fill, Margin = Padding.Empty, AutoEllipsis = true };
+        card.Controls.Add(duration, 0, 1);
+        card.Controls.Add(performance, 0, 2);
+        var profile = new Label { Dock = DockStyle.Fill, Margin = Padding.Empty, AutoEllipsis = true };
+        card.Controls.Add(profile, 0, 3);
 
         var permissions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
         GuestDevices initial;
@@ -122,7 +170,7 @@ internal sealed partial class RemotePlayForm
         AddPermission("Mando", GuestDevices.Pad, true);
         AddPermission("Teclado", GuestDevices.Keyboard, guest.CanManageDesktop);
         AddPermission("Mouse", GuestDevices.Mouse, guest.CanManageDesktop);
-        card.Controls.Add(permissions, 0, 1);
+        card.Controls.Add(permissions, 0, 4);
         var kick = new Button { Text = "Expulsar", AutoSize = true, AccessibleName = $"Expulsar a {guest.Name}", Margin = Padding.Empty };
         StyleButton(kick);
         kick.ForeColor = Danger;
@@ -133,8 +181,10 @@ internal sealed partial class RemotePlayForm
             try { await guest.KickAsync(); }
             catch (AggregateException ex) { Trace.Note($"Error al expulsar a un invitado: {ex.Message}"); }
         };
-        card.Controls.Add(kick, 0, 2);
-        return card;
+        card.Controls.Add(kick, 0, 5);
+        var result = new GuestCard(card, duration, performance, profile);
+        UpdateGuestPerformance(guest, result);
+        return result;
 
         void AddPermission(string caption, GuestDevices device, bool available)
         {

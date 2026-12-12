@@ -4,7 +4,7 @@ namespace RemotePlay;
 
 internal sealed partial class RemotePlayForm
 {
-    private readonly CheckBox hostPriority = new() { Text = "Priorizar transmisión en este PC" };
+    private readonly CheckBox hostPriority = new() { Text = "Priorizar transmisión en este PC", Checked = true };
     private readonly Label localPriorityStatus = new() { AutoSize = true, Text = "Se activa mientras compartes y se restaura al detener la sesión." };
     private readonly Label networkPriorityStatus = new() { AutoSize = true, Text = "Comprobando prioridad de red…" };
     private readonly Button networkPriorityButton = new() { Text = "Activar prioridad de red", Width = 230 };

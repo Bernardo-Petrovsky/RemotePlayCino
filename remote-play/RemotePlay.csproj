@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>0.12.3</Version>
+    <Version>0.15.0</Version>
     <AssemblyName>RemotePlayCino</AssemblyName>
     <RootNamespace>RemotePlay</RootNamespace>
     <Product>RemotePlayCino</Product>
@@ -19,15 +19,22 @@
     <DebugType>embedded</DebugType>
     <NuGetAuditMode>all</NuGetAuditMode>
     <WarningsAsErrors>$(WarningsAsErrors);NU1903;NU1904</WarningsAsErrors>
+    <!-- The portable adds ILLink/runtime dependencies; keep its lock separate from normal builds and tests. -->
+    <NuGetLockFilePath Condition="'$(PublishSingleFile)' == 'true'">packages.portable.lock.json</NuGetLockFilePath>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RemotePlay.Tests" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="4.0.0" />
     <PackageReference Include="SonarAnalyzer.CSharp" Version="10.36.0.15337" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Assets/GamepadCino.png" LogicalName="RemotePlay.Assets.GamepadCino.png" />
     <EmbeddedResource Include="Assets/GamepadCino.ico" LogicalName="RemotePlay.Assets.GamepadCino.ico" />
+    <EmbeddedResource Include="Assets/DecoderProbe.h264" LogicalName="RemotePlay.Assets.DecoderProbe.h264" />
     <Content Include="../build/native/sdl3-3.4.20/SDL3.dll" Link="SDL3.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../build/native/sdl3-3.4.20/SDL3-LICENSE.txt" Link="SDL3-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="Wired-Pro2-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />

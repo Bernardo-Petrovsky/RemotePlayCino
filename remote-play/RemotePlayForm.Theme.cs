@@ -14,12 +14,21 @@ internal sealed partial class RemotePlayForm
         card.Controls.Add(Note("Elige cómo se ve la aplicación. El cambio es inmediato y se recuerda la próxima vez.", card));
         var tiles = new FlowLayoutPanel
         {
-            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
-            Dock = DockStyle.Top, Margin = new Padding(0, 6, 0, 0), Padding = Padding.Empty, BackColor = Surface
+            WrapContents = true, Dock = DockStyle.Top, Margin = new Padding(0, 6, 0, 0), Padding = Padding.Empty,
+            BackColor = Surface, Height = 200
         };
-        // Constrain before measuring: otherwise an autosized flow can request a single, very wide row.
-        card.SizeChanged += (_, _) => tiles.MaximumSize =
-            new Size(Math.Max(1, card.ClientSize.Width - card.Padding.Horizontal), 0);
+        // The height comes from how many tiles fit per row: an autosized flow measured itself before the card
+        // had its width and kept the height of a single column, leaving a large empty card.
+        void FitTiles()
+        {
+            int width = Math.Max(1, card.ClientSize.Width - card.Padding.Horizontal);
+            int perRow = Math.Max(1, (width + 16) / (210 + 16));
+            int rows = (tiles.Controls.Count + perRow - 1) / perRow;
+            int height = Math.Max(1, rows) * (188 + 12);
+            if (tiles.Height != height)
+                tiles.Height = height;
+        }
+        card.SizeChanged += (_, _) => FitTiles();
         foreach ((ThemeChoice choice, string title, string detail) in new[]
         {
             (ThemeChoice.Dark, "Café", "Fondo oscuro, cómodo de noche"),
@@ -38,9 +47,11 @@ internal sealed partial class RemotePlayForm
             tiles.Controls.Add(tile);
         }
         card.Controls.Add(tiles);
+        FitTiles();
         var column = Stack(Background, Padding.Empty);
         column.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         column.Dock = DockStyle.Top;
+        column.Controls.Add(BuildPerformanceCard());
         column.Controls.Add(card);
         column.Controls.Add(BuildUpdateCard());
         page.Controls.Add(column);
@@ -59,6 +70,7 @@ internal sealed partial class RemotePlayForm
         }
         ResumeLayout(true);
         Theme.StyleWindow(this);
+        RefreshScrollbarThemes();
         foreach (ThemeTile tile in themeTiles)
             tile.Invalidate();
         Invalidate(true);

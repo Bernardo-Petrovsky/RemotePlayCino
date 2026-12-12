@@ -1,0 +1,24 @@
+RemotePlayCino — distribucion desde la edicion portable 0.12.2
+
+Las publicaciones posteriores deben adjuntar RemotePlayCino.exe y RemotePlayCino.exe.sha256.
+La 0.12.2 portable ya selecciona el EXE antes que un ZIP. No necesita una recompilacion para recibir futuras publicaciones de solo EXE.
+
+Compilar-portable.ps1 reutiliza la carpeta de esa version (con espacios o guiones) y su Datos existente.
+Si no existe, genera dist/RemotePlayCino V <version>/RemotePlayCino.exe y su huella.
+La version y la copia se validan antes de reemplazar el EXE; el anterior se respalda en build.
+La compilacion no elimina otras entregas, perfiles ni diagnosticos.
+Tambien deja una carpeta publicacion dentro de su directorio de trabajo, con unicamente esos dos archivos.
+Compilador-automatico.bat y build-trace.bat usan ese mismo flujo mediante Compilar-solicitud.ps1.
+La carpeta para publicar se indica en el registro como PUBLICACION=... y la etiqueta debe coincidir con TAG=v<version>.
+
+Preparar-publicacion.ps1 comprueba la version interna y rechaza carpetas con datos o archivos adicionales.
+No subir Datos, ajustes, registros, fuentes ni los directorios de trabajo completos.
+El ZIP integrado que contiene las dependencias es parte interna del EXE; no se publica como descarga aparte.
+
+La publicacion v0.12.2 conserva su ZIP de compatibilidad para la transicion desde 0.12.1.
+La 0.12.1 solo entiende ZIP: debe pasar a 0.12.2 antes de usar las futuras actualizaciones EXE.
+Si queda en una version anterior cuando la mas reciente ya solo ofrece EXE, puede abrir manualmente el EXE nuevo para migrar su perfil.
+No reemplazar los binarios de una version ya publicada por una recompilacion con la misma version.
+
+La actualizacion verifica SHA-256 y version interna, reemplaza el EXE y conserva Datos.
+Para iniciar una actualizacion hay que detener la transmision y desconectar el cliente.

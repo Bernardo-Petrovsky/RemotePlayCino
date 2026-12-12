@@ -24,16 +24,15 @@ internal sealed partial class RemotePlayForm
         BackColor = Background;
         ForeColor = TextColor;
 
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        var root = Smooth(new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 });
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        Controls.Add(root);
 
         var header = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty,
-            Padding = new Padding(24, 0, 22, 0), BackColor = Surface
+            Padding = new Padding(24, 0, 12, 0), BackColor = Surface
         };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -54,21 +53,26 @@ internal sealed partial class RemotePlayForm
             Font = new Font(Font.FontFamily, 17, FontStyle.Bold), ForeColor = TextColor
         };
         identity.Controls.AddRange(logo, brand);
-        var nav = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right };
+        var nav = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
         var hostTab = new Button { Text = "Anfitrión", Width = 105, AccessibleName = "Vista Anfitrión" };
         var clientTab = new Button { Text = "Cliente", Width = 105, AccessibleName = "Vista Cliente" };
         var appearanceTab = new Button { Text = "Ajustes", Width = 105, AccessibleName = "Vista Ajustes: apariencia y actualizaciones" };
         var save = new Button { Text = "Guardar cambios", Width = 142 };
         StyleButton(save);
+        save.Height = 36;
+        save.Margin = new Padding(0, 14, 26, 0);
         save.Click += (_, _) => SaveSettings();
         settingsFeedback.ForeColor = Muted;
-        settingsFeedback.Margin = new Padding(4, 12, 8, 0);
+        settingsFeedback.Margin = new Padding(4, 22, 8, 0);
+        foreach (Button tab in new[] { hostTab, clientTab, appearanceTab })
+            PrepareTab(tab);
+        nav.Margin = Padding.Empty;
         nav.Controls.AddRange(settingsFeedback, save, hostTab, clientTab, appearanceTab);
         header.Controls.Add(identity, 0, 0);
         header.Controls.Add(nav, 1, 0);
         root.Controls.Add(header, 0, 0);
 
-        var content = new Panel { Dock = DockStyle.Fill, Margin = new Padding(22, 20, 22, 22) };
+        var content = Smooth(new Panel { Dock = DockStyle.Fill, Margin = new Padding(22, 20, 22, 22) });
         var host = BuildHostPage();
         var client = BuildClientPage();
         var appearance = BuildAppearancePage();
@@ -78,7 +82,7 @@ internal sealed partial class RemotePlayForm
         var actions = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty,
-            Padding = new Padding(24, 8, 22, 8), BackColor = Surface
+            Padding = new Padding(24, 4, 22, 4), BackColor = SelectedTint
         };
         actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240));
         actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -105,33 +109,188 @@ internal sealed partial class RemotePlayForm
         actions.Controls.Add(returnToViewer, 2, 0);
         root.Controls.Add(actions, 0, 1);
 
+        int shownPage = -1;
         void ShowPage(int page)
         {
             bool showHost = page == 0, showClient = page == 1;
-            host.Visible = showHost;
-            client.Visible = showClient;
-            appearance.Visible = page == 2;
-            applyHostChanges.Visible = liveSettingsStatus.Visible = showHost;
-            applyClientChanges.Visible = clientSettingsStatus.Visible = returnToViewer.Visible = showClient;
-            root.RowStyles[1].Height = page == 2 ? 0 : 76;
-            StyleButton(hostTab, showHost);
-            StyleButton(clientTab, showClient);
-            StyleButton(appearanceTab, page == 2);
+            // The page is laid out with drawing paused and painted once, instead of control by control.
+            using (PauseDrawing(content))
+            {
+                root.SuspendLayout();
+                host.Visible = showHost;
+                client.Visible = showClient;
+                appearance.Visible = page == 2;
+                applyHostChanges.Visible = liveSettingsStatus.Visible = showHost;
+                applyClientChanges.Visible = clientSettingsStatus.Visible = returnToViewer.Visible = showClient;
+                shownPage = page;
+                UpdateActionBar();
+                root.ResumeLayout(true);
+            }
+            SetTab(hostTab, showHost);
+            SetTab(clientTab, showClient);
+            SetTab(appearanceTab, page == 2);
         }
+        // The bar only takes room while a session is running, when its button can actually apply something.
+        updateActionBar = () =>
+        {
+            bool session = shownPage == 0 ? liveHostSettings is not null : shownPage == 1 && clientStop is not null;
+            float height = session ? 64 : 0;
+            if (root.RowStyles[1].Height != height)
+                root.RowStyles[1].Height = height;
+        };
         void SelectPage(bool showHost) => ShowPage(showHost ? 0 : 1);
         hostTab.Click += (_, _) => ShowPage(0);
         clientTab.Click += (_, _) => ShowPage(1);
         appearanceTab.Click += (_, _) => ShowPage(2);
         selectSettingsPage = SelectPage;
         SelectPage(true);
+        Controls.Add(root);
+        foreach (Control scrolling in new Control[] { host, client, appearance, guestList })
+            DarkScrollbars(scrolling);
+        // Hidden pages get their window handles while the app is idle, so the first switch to them is instant.
+        Shown += (_, _) => BeginInvoke(() =>
+        {
+            foreach (Control page in new[] { host, client, appearance })
+                CreateHandles(page);
+        });
+    }
+
+    private Action updateActionBar = static () => { };
+
+    private void UpdateActionBar() => updateActionBar();
+
+    private static void CreateHandles(Control control)
+    {
+        _ = control.Handle;
+        foreach (Control child in control.Controls)
+            CreateHandles(child);
+    }
+
+    private const int SetRedrawMessage = 0x000B;
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendWindowMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RedrawWindow(IntPtr window, IntPtr update, IntPtr region, uint flags);
+
+    /// <summary>Stops a container from painting until disposed, then repaints it and its children in one pass.</summary>
+    private static IDisposable PauseDrawing(Control control) => new DrawingPause(control);
+
+    private sealed class DrawingPause : IDisposable
+    {
+        private readonly Control? control;
+
+        internal DrawingPause(Control target)
+        {
+            if (!target.IsHandleCreated || !target.Visible) return;
+            control = target;
+            SendWindowMessage(target.Handle, SetRedrawMessage, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public void Dispose()
+        {
+            if (control is null || !control.IsHandleCreated) return;
+            SendWindowMessage(control.Handle, SetRedrawMessage, new IntPtr(1), IntPtr.Zero);
+            // Erase, invalidate and paint every child now.
+            RedrawWindow(control.Handle, IntPtr.Zero, IntPtr.Zero, 0x0001 | 0x0004 | 0x0080 | 0x0100 | 0x0400);
+        }
+    }
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr window, string? appName, string? idList);
+
+    private static readonly List<Control> ThemedScrollers = [];
+
+    /// <summary>Scrollbars follow the style: dark ones on dark palettes instead of the light Windows default.</summary>
+    private static void DarkScrollbars(Control control)
+    {
+        ThemedScrollers.Add(control);
+        control.HandleCreated += (_, _) => ApplyScrollbarTheme(control);
+        if (control.IsHandleCreated)
+            ApplyScrollbarTheme(control);
+    }
+
+    private static void ApplyScrollbarTheme(Control control)
+    {
+        try
+        {
+            _ = SetWindowTheme(control.Handle, Theme.Current.IsDark ? "DarkMode_Explorer" : "Explorer", null);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // Without visual styles the classic scrollbar stays.
+        }
+    }
+
+    private static void RefreshScrollbarThemes()
+    {
+        foreach (Control control in ThemedScrollers)
+            if (control.IsHandleCreated)
+                ApplyScrollbarTheme(control);
+    }
+
+    /// <summary>Header tabs: plain text on the bar, the open one marked by an accent line underneath.</summary>
+    private void PrepareTab(Button tab)
+    {
+        tab.AutoSize = false;
+        tab.Size = new Size(104, 64);
+        tab.Margin = Padding.Empty;
+        tab.FlatStyle = FlatStyle.Flat;
+        tab.FlatAppearance.BorderSize = 0;
+        tab.FlatAppearance.MouseOverBackColor = Surface;
+        tab.FlatAppearance.MouseDownBackColor = Surface;
+        tab.BackColor = Surface;
+        tab.ForeColor = Muted;
+        tab.Cursor = Cursors.Hand;
+        tab.Paint += (_, e) =>
+        {
+            if (tab.Tag is not true) return;
+            using var line = new SolidBrush(Accent);
+            int inset = 18;
+            e.Graphics.FillRectangle(line, inset, tab.Height - 4, tab.Width - inset * 2, 4);
+        };
+        tab.MouseEnter += (_, _) => { if (tab.Tag is not true) tab.ForeColor = TextColor; };
+        tab.MouseLeave += (_, _) => { if (tab.Tag is not true) tab.ForeColor = Muted; };
+    }
+
+    private void SetTab(Button tab, bool selected)
+    {
+        tab.Tag = selected;
+        tab.ForeColor = selected ? TextColor : Muted;
+        tab.Font = selected ? SharedFont(Font.Size, FontStyle.Bold) : Font;
+        tab.AccessibleDescription = selected ? "Vista abierta" : null;
+        tab.Invalidate();
+    }
+
+    // Containers repaint their background and card outlines off-screen, so resizing or switching pages no longer flickers.
+    private static readonly System.Reflection.PropertyInfo DoubleBufferedProperty =
+        typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    private static T Smooth<T>(T control) where T : Control
+    {
+        DoubleBufferedProperty.SetValue(control, true);
+        return control;
+    }
+
+    // One font per size and style for the whole window instead of a new GDI font for every heading.
+    private static readonly Dictionary<(string, float, FontStyle), Font> SharedFonts = [];
+
+    private Font SharedFont(float size, FontStyle style)
+    {
+        var key = (Font.FontFamily.Name, size, style);
+        if (!SharedFonts.TryGetValue(key, out Font? font))
+            SharedFonts[key] = font = new Font(Font.FontFamily, size, style);
+        return font;
     }
 
     private Control BuildHostPage()
     {
-        var page = new TableLayoutPanel
+        var page = Smooth(new TableLayoutPanel
         {
             Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, AutoScroll = true, Padding = new Padding(24, 14, 24, 16)
-        };
+        });
         page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 57));
         page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 43));
 
@@ -148,33 +307,26 @@ internal sealed partial class RemotePlayForm
             e.Graphics.FillRectangle(edge, 0, 0, 4, card.Height);
         };
         card.Controls.Add(Heading("Compartir pantalla"));
-        card.Controls.Add(FieldRow(Field("IP local del anfitrión", hostAddress), Field("Puerto", hostPort), 100));
-        var copyIp = new Button { Text = "Copiar IP local", Width = 124 };
-        StyleButton(copyIp);
+        // Each value has its copy button on the same line, so the card reads as three short rows.
+        var copyIp = new Button { Text = "Copiar", Width = 76, AccessibleName = "Copiar IP local" };
         copyIp.Click += (_, _) => CopyHostAddress();
-        card.Controls.Add(copyIp);
-        card.Controls.Add(Field("IP para invitados por Internet", publicAddress));
-        StyleButton(copyPublicAddress);
-        StyleButton(refreshPublicAddress);
-        var internetActions = new FlowLayoutPanel
-        {
-            AutoSize = true, WrapContents = true, Dock = DockStyle.Top, Margin = new Padding(0, 0, 0, 5)
-        };
-        internetActions.Controls.AddRange(copyPublicAddress, refreshPublicAddress);
-        card.Controls.Add(internetActions);
-        card.Controls.Add(Note("Para otra red, comparte la IP para Internet, el puerto y el código de esta sesión.", card));
-        StyleButton(copy);
-        StyleButton(revealCode);
-        copy.Height = revealCode.Height = 26;
-        copy.Margin = new Padding(0, 0, 6, 0);
-        revealCode.Margin = Padding.Empty;
-        var codeActions = new FlowLayoutPanel
-        {
-            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty
-        };
-        codeActions.Controls.AddRange(copy, revealCode);
+        StyleInput(hostAddress, "IP local del anfitrión");
+        card.Controls.Add(FieldRow(Field("IP local del anfitrión", FieldRow(hostAddress, InlineActions(copyIp), 76)),
+            Field("Puerto", hostPort), 100));
+        copyPublicAddress.Text = "Copiar";
+        copyPublicAddress.Width = 76;
+        copyPublicAddress.AccessibleName = "Copiar IP para Internet";
+        refreshPublicAddress.Text = "Actualizar";
+        refreshPublicAddress.Width = 96;
+        refreshPublicAddress.AccessibleName = "Actualizar IP para Internet";
+        StyleInput(publicAddress, "IP para invitados por Internet");
+        card.Controls.Add(Field("IP para invitados por Internet",
+            FieldRow(publicAddress, InlineActions(copyPublicAddress, refreshPublicAddress), 178)));
+        copy.Width = 76;
+        revealCode.Width = 82;
         StyleInput(hostCode, "Código de acceso");
-        card.Controls.Add(Field("Código de acceso", FieldRow(hostCode, codeActions, 156)));
+        card.Controls.Add(Field("Código de acceso", FieldRow(hostCode, InlineActions(copy, revealCode), 164)));
+        card.Controls.Add(Note("Para otra red, comparte la IP para Internet, el puerto y el código de esta sesión.", card));
         card.Controls.Add(StatusLine(copyFeedback, card, Muted));
         StyleButton(hostButton, primary: true);
         hostButton.Dock = DockStyle.Top;
@@ -234,6 +386,7 @@ internal sealed partial class RemotePlayForm
             toggle.Text = details.Visible ? "Ocultar opciones avanzadas" : "Mostrar opciones avanzadas";
         };
         details.Controls.Add(Field("Codificador", hostEncoder));
+        details.Controls.Add(Field("Captura con NVIDIA NVENC", hostCapture));
         details.Controls.Add(Field("Salida de audio (modo completo)", hostAudioDevice));
         details.Controls.Add(ClientDivider());
         details.Controls.Add(Subheading("Prioridad del equipo"));
@@ -269,7 +422,7 @@ internal sealed partial class RemotePlayForm
     private Label Subheading(string text) => new()
     {
         Text = text, AutoSize = true, Margin = new Padding(0, 0, 0, 10), ForeColor = Accent,
-        Font = new Font(Font.FontFamily, 11, FontStyle.Bold)
+        Font = SharedFont(11, FontStyle.Bold)
     };
 
     private static Label Note(string text, Control parent)
@@ -282,7 +435,7 @@ internal sealed partial class RemotePlayForm
     private Control BuildClientPage()
     {
         // Settings have no video child: the surface belongs only to the independent viewer.
-        video.Presented += () => framesPresented++;
+        video.Presented += () => { framesPresented++; PerformanceMetrics.RecordDisplayed(); };
         video.Margin = Padding.Empty;
         var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
         var page = new TableLayoutPanel
@@ -348,7 +501,9 @@ internal sealed partial class RemotePlayForm
         devices.Controls.Add(Field("Mando local", clientPad));
         devices.Controls.Add(Option(nintendoLetters));
         devices.Controls.Add(StatusLine(controllerHint, devices, Muted));
-        devices.Controls.Add(StatusLine(padReadout, devices, TextColor));
+        StyleButton(controllerSettingsButton);
+        controllerSettingsButton.Margin = new Padding(0, 6, 0, 4);
+        devices.Controls.Add(controllerSettingsButton);
         devices.Controls.Add(ClientDivider());
         devices.Controls.Add(Option(clientInput));
         devices.Controls.Add(StatusLine(clientExtras, devices, Muted));
@@ -375,7 +530,7 @@ internal sealed partial class RemotePlayForm
     {
         if (viewer is not null)
             return;
-        var window = new ViewerForm(video);
+        var window = new ViewerForm(video, clientAudioLevel);
         viewer = window;
         returnToViewer.Enabled = fullscreenButton.Enabled = true;
         window.SettingsRequested += ShowClientSettings;
@@ -383,7 +538,9 @@ internal sealed partial class RemotePlayForm
         {
             viewer = null;
             returnToViewer.Enabled = fullscreenButton.Enabled = false;
-            if (!closing && clientStop is { } stop)
+            if (!closing && reconnectPending)
+                CancelReconnect();
+            else if (!closing && clientStop is { } stop)
                 await StopClientAsync(stop);
         };
         window.Show();
@@ -466,7 +623,7 @@ internal sealed partial class RemotePlayForm
         private FormWindowState restoreState;
         internal event Action? SettingsRequested;
 
-        internal ViewerForm(VideoSurface surface)
+        internal ViewerForm(VideoSurface surface, ClientAudioLevel audioLevel)
         {
             this.surface = surface;
             Text = AppBrand.Name;
@@ -478,9 +635,10 @@ internal sealed partial class RemotePlayForm
             MinimumSize = new Size(480, 270);
             surface.Dock = DockStyle.Fill;
 
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             layout.Controls.Add(surface, 0, 0);
 
             var footer = new TableLayoutPanel
@@ -501,6 +659,40 @@ internal sealed partial class RemotePlayForm
             settings.Click += (_, _) => SettingsRequested?.Invoke();
             footer.Controls.Add(settings, 2, 0);
             layout.Controls.Add(footer, 0, 1);
+
+            var audio = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill, WrapContents = false, Padding = new Padding(8, 0, 8, 0),
+                BackColor = Surface, ForeColor = TextColor
+            };
+            var mute = new Button { AutoSize = true, Height = 28 };
+            StyleButton(mute);
+            var slider = new TrackBar
+            {
+                Minimum = 0, Maximum = 100, Value = audioLevel.Volume, TickStyle = TickStyle.None,
+                AutoSize = false, Width = 144, Height = 28, SmallChange = 1, LargeChange = 10,
+                AccessibleName = "Volumen de la transmisión"
+            };
+            var volume = new Label { TextAlign = ContentAlignment.MiddleLeft, Width = 104, Height = 28 };
+            void RefreshAudioLevel()
+            {
+                mute.Text = audioLevel.Muted ? "Activar audio" : "Silenciar";
+                mute.AccessibleName = mute.Text + " de la transmisión";
+                volume.Text = $"Volumen {audioLevel.Volume}%";
+            }
+            slider.ValueChanged += (_, _) =>
+            {
+                audioLevel.Volume = slider.Value;
+                RefreshAudioLevel();
+            };
+            mute.Click += (_, _) =>
+            {
+                audioLevel.Muted = !audioLevel.Muted;
+                RefreshAudioLevel();
+            };
+            RefreshAudioLevel();
+            audio.Controls.AddRange(mute, slider, volume);
+            layout.Controls.Add(audio, 0, 2);
             Controls.Add(layout);
             SetDeviceState(mouse, false);
             SetDeviceState(keyboard, false);
@@ -661,25 +853,30 @@ internal sealed partial class RemotePlayForm
         if (box.Focused && box.Enabled) ControlPaint.DrawFocusRectangle(e.Graphics, text, TextColor, box.BackColor);
     }
 
-    private static TableLayoutPanel Stack(Color color, Padding padding) => new()
+    private static TableLayoutPanel Stack(Color color, Padding padding) => Smooth(new TableLayoutPanel
     {
         AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
         ColumnCount = 1, GrowStyle = TableLayoutPanelGrowStyle.AddRows, BackColor = color,
         Margin = Padding.Empty, Padding = padding
-    };
+    });
 
     private Label Heading(string text) => new()
     {
         Text = text, AutoSize = true, Margin = new Padding(0, 0, 0, 16), ForeColor = TextColor,
-        Font = new Font(Font.FontFamily, 15, FontStyle.Bold)
+        Font = SharedFont(15, FontStyle.Bold)
     };
 
     private static Label StatusLine(Label label, Control parent, Color color)
     {
         label.ForeColor = color;
         label.Margin = new Padding(0, 5, 0, 0);
-        parent.SizeChanged += (_, _) => label.MaximumSize =
-            new Size(Math.Max(100, parent.ClientSize.Width - parent.Padding.Horizontal), 0);
+        parent.SizeChanged += (_, _) =>
+        {
+            // Only when the width really changed: a new maximum size makes the whole card lay out again.
+            var limit = new Size(Math.Max(100, parent.ClientSize.Width - parent.Padding.Horizontal), 0);
+            if (label.MaximumSize != limit)
+                label.MaximumSize = limit;
+        };
         return label;
     }
 
@@ -736,6 +933,26 @@ internal sealed partial class RemotePlayForm
             combo.Enabled ? TextColor : Muted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
             TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         e.DrawFocusRectangle();
+    }
+
+    /// <summary>Small buttons that sit at the end of a text field, at the field's height.</summary>
+    private static FlowLayoutPanel InlineActions(params Button[] buttons)
+    {
+        var row = new FlowLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty
+        };
+        for (int index = 0; index < buttons.Length; index++)
+        {
+            Button button = buttons[index];
+            StyleButton(button);
+            button.Height = 27;
+            button.BackColor = Input;
+            button.FlatAppearance.MouseOverBackColor = SelectedTint;
+            button.Margin = new Padding(0, 0, index == buttons.Length - 1 ? 0 : 6, 0);
+            row.Controls.Add(button);
+        }
+        return row;
     }
 
     private static TableLayoutPanel FieldRow(Control main, Control secondary, int secondaryWidth)

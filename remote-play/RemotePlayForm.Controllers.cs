@@ -29,11 +29,12 @@ internal sealed partial class RemotePlayForm
             controllerKey = choice.Key;
             controllerName = choice.Device?.Name ?? choice.Name;
             controllers.Select(choice.Device);
-            nintendoLetters.Enabled = choice.Device?.Nintendo == true;
+            nintendoLetters.Enabled = choice.Device is { Nintendo: true, JoyCon: null };
             RefreshControllerHint();
         };
         nintendoLetters.CheckedChanged += (_, _) =>
         { controllers.SetNintendoLetters(nintendoLetters.Checked); RefreshControllerHint(); };
+        InitializeControllerTest(settings);
         RefreshControllerList();
     }
 
@@ -72,13 +73,30 @@ internal sealed partial class RemotePlayForm
         }
         finally { clientPad.EndUpdate(); updatingControllers = false; }
         controllers.Select(selected.Device);
-        nintendoLetters.Enabled = selected.Device?.Nintendo == true;
+        nintendoLetters.Enabled = selected.Device is { Nintendo: true, JoyCon: null };
         RefreshControllerHint();
     }
 
     private void RefreshControllerHint()
     {
         if (controllers?.Current.Error is { } error) { controllerHint.Text = error; return; }
+        if (clientPad.SelectedItem is ControllerChoice { Device: NextSyncIdentity.NamedPad })
+        {
+            controllerHint.Text = controllers.Current.Devices.Any(device => device is JoyConPair)
+                ? "NextSync gestiona los Joy-Con. Selecciona L + R en esta lista para enviar la pareja como un jugador."
+                : "NextSync gestiona esta entrada. Para una pareja, conecta ambos lados y activa su salida Xbox en NextSync.";
+            return;
+        }
+        if (clientPad.SelectedItem is ControllerChoice { Device: JoyConPair })
+        {
+            controllerHint.Text = "Los dos Joy-Con se envían como un mando. Elige un lado en la lista para usarlos por separado.";
+            return;
+        }
+        if (clientPad.SelectedItem is ControllerChoice { Device.JoyCon: not null })
+        {
+            controllerHint.Text = "En solitario, sujétalo en horizontal. Selecciona L + R para usar los dos juntos.";
+            return;
+        }
         if (clientPad.SelectedItem is ControllerChoice { Device.Nintendo: true })
             controllerHint.Text = nintendoLetters.Checked
                 ? "Letras Nintendo: A/B y X/Y conservan su letra en el mando del juego."
@@ -90,6 +108,10 @@ internal sealed partial class RemotePlayForm
     private void RefreshControllerReadout()
     {
         RefreshControllerList();
+        RefreshControllerTest();
+        // The readout lives on the Client page; while it is hidden or minimized there is nobody to read it.
+        if (!padReadout.Visible)
+            return;
         if (clientPad.SelectedItem is not ControllerChoice { Device: { } device })
         {
             if (controllerKey == "") padReadout.Text = "Envío del mando desactivado.";
@@ -110,6 +132,7 @@ internal sealed partial class RemotePlayForm
     {
         if (disposing)
         {
+            settingsWindow?.Dispose();
             viewer?.Dispose();
             video.Dispose();
             controllers?.Dispose();

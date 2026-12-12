@@ -61,7 +61,7 @@ internal sealed partial class RemotePlayForm
             if (closing || IsDisposed)
                 return;
             detectedPublicAddress = null;
-            publicAddress.Text = "Sin detectar · pulsa Actualizar IP";
+            publicAddress.Text = "Sin detectar · pulsa Actualizar";
             copyPublicAddress.Enabled = false;
         }
         finally

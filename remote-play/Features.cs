@@ -9,7 +9,8 @@ namespace RemotePlay;
 internal readonly record struct HostOptions(bool Audio, bool Input, int BandwidthMbps = 0, int MaxFps = 0,
     int Encoder = 0, int Display = 0, string? AudioDevice = null, int IdleMinutes = 0, bool LockOnDisconnect = false,
     bool LimitLocal1440 = true, int AudioMode = 0, AudioApplication? AudioApplication = null,
-    bool RequireApproval = true, LiveHostSettings? Live = null, HostMousePriority? MousePriority = null);
+    bool RequireApproval = true, LiveHostSettings? Live = null, HostMousePriority? MousePriority = null,
+    NvidiaCapture Capture = NvidiaCapture.Automatic);
 
 // Tracks the last time the guest did something, for the idle kick.
 internal sealed class IdleTracker(int minutes, Func<int>? currentLimit = null)
@@ -38,11 +39,15 @@ internal static class HostActions
             Trace.Note("Windows no pudo bloquear la sesión al desconectarse el invitado.");
     }
 }
-internal enum VideoDecoder { Software, D3d11, Nvidia }
+internal enum VideoDecoder { Software, D3d11, Nvidia, Automatic }
+internal enum VideoEncoder { Automatic, Nvidia, Software, Amd }
+internal enum NvidiaCapture { Automatic, GraphicsCapture, DesktopDuplication }
 
 internal readonly record struct ClientOptions(bool Audio, Channel<byte[]>? Input, int Quality = Qualities.DefaultCode,
     VideoDecoder Decoder = VideoDecoder.Software, Action<double, bool, GuestDevices?>? NetworkStatus = null, Action<bool>? InputState = null,
-    string? GuestName = null, bool SendDesktopInput = true);
+    string? GuestName = null, bool SendDesktopInput = true, Func<GuestPerformance?>? Performance = null,
+    string? DiagnosticDirectory = null, Func<MotionSample?>? PollMotion = null, Action<byte, byte>? Rumble = null,
+    GuestResumeState? Resume = null, ClientAudioLevel? AudioLevel = null, Func<PadIdentity?>? PollIdentity = null);
 
 internal readonly record struct VideoQuality(string Name, int Width, int Height, int Fps, int Mbps);
 
@@ -202,7 +207,8 @@ internal static class AudioFeed
     }
 
     // Client: the tag byte was already read by the caller.
-    internal static async Task ReceiveAsync(Stream stream, Action<string> status, CancellationToken stop)
+    internal static async Task ReceiveAsync(Stream stream, Action<string> status, CancellationToken stop,
+        ClientAudioLevel? level = null)
     {
         var enabled = new byte[1];
         await stream.ReadExactlyAsync(enabled, stop);
@@ -219,7 +225,7 @@ internal static class AudioFeed
         if (rate is < 8000 or > 192000 || channels is < 1 or > 2)
             throw new IOException("Formato de audio inválido.");
 
-        var buffer = new PcmPlaybackBuffer(new WaveFormat(rate, 16, channels));
+        var buffer = new PcmPlaybackBuffer(new WaveFormat(rate, 16, channels), level: level);
         using var output = new WasapiOut(AudioClientShareMode.Shared, 40);
         output.Init(buffer);
         output.Play();

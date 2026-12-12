@@ -2,7 +2,9 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using Nefarius.ViGEm.Client;
 using Nefarius.ViGEm.Client.Targets;
+using Nefarius.ViGEm.Client.Targets.Xbox360;
 using Nefarius.ViGEm.Client.Targets.Xbox360.Exceptions;
+using System.Diagnostics;
 
 namespace RemotePlay;
 
@@ -22,17 +24,17 @@ internal readonly record struct PadState(
     internal const ushort ButtonMask = 0xF3FF;
     internal const int PacketSize = 13;
 
-    internal static void Write(byte[] buffer, PadState? state)
+    internal static void Write(Span<byte> buffer, PadState? state)
     {
         buffer[0] = state.HasValue ? (byte)1 : (byte)0;
         PadState pad = state.GetValueOrDefault();
-        BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(1), pad.Buttons);
+        BinaryPrimitives.WriteUInt16LittleEndian(buffer[1..], pad.Buttons);
         buffer[3] = pad.LT;
         buffer[4] = pad.RT;
-        BinaryPrimitives.WriteInt16LittleEndian(buffer.AsSpan(5), pad.LX);
-        BinaryPrimitives.WriteInt16LittleEndian(buffer.AsSpan(7), pad.LY);
-        BinaryPrimitives.WriteInt16LittleEndian(buffer.AsSpan(9), pad.RX);
-        BinaryPrimitives.WriteInt16LittleEndian(buffer.AsSpan(11), pad.RY);
+        BinaryPrimitives.WriteInt16LittleEndian(buffer[5..], pad.LX);
+        BinaryPrimitives.WriteInt16LittleEndian(buffer[7..], pad.LY);
+        BinaryPrimitives.WriteInt16LittleEndian(buffer[9..], pad.RX);
+        BinaryPrimitives.WriteInt16LittleEndian(buffer[11..], pad.RY);
     }
 
     internal static PadState? Read(byte[] buffer) => buffer[0] switch
@@ -76,6 +78,36 @@ internal sealed class VirtualPad : IDisposable
     private static readonly Lock OwnGate = new();
     private static readonly HashSet<VirtualPad> Outputs = [];
     private int ownSlot = -1;
+    // Vibration the game or NextSync writes to this pad (large motor, small motor); raised on a ViGEm thread.
+    internal event Action<byte, byte>? Vibration;
+    private void OnFeedback(object sender, Xbox360FeedbackReceivedEventArgs e) => Vibration?.Invoke(e.LargeMotor, e.SmallMotor);
+
+    // XInput slot (0-3) of this pad, or -1 while XInput has not assigned one yet.
+    internal int Slot
+    {
+        get
+        {
+            if (pad is null) return -1;
+            int cached = Volatile.Read(ref ownSlot);
+            if (cached >= 0) return cached;
+            try
+            {
+                int assigned = pad.UserIndex;
+                if (assigned is >= 0 and < 4)
+                    lock (OwnGate)
+                    {
+                        if (ownSlot < 0)
+                        {
+                            ownSlot = assigned;
+                            Interlocked.Or(ref ownSlots, 1 << assigned);
+                        }
+                        return ownSlot;
+                    }
+            }
+            catch (Xbox360UserIndexNotReportedException) { /* XInput assigns the index asynchronously. */ }
+            return -1;
+        }
+    }
     internal static bool IsOwnSlot(int slot)
     {
         if (slot is < 0 or > 3) return false;
@@ -84,7 +116,7 @@ internal sealed class VirtualPad : IDisposable
         {
             foreach (VirtualPad output in Outputs)
             {
-                if (output.ownSlot >= 0) continue;
+                if (output.pad is null || output.ownSlot >= 0) continue;
                 try
                 {
                     int assigned = output.pad.UserIndex;
@@ -100,7 +132,7 @@ internal sealed class VirtualPad : IDisposable
         return (Volatile.Read(ref ownSlots) & (1 << slot)) != 0;
     }
     private readonly ViGEmClient client = new();
-    private readonly IXbox360Controller pad;
+    private readonly IXbox360Controller? pad;
 
     internal VirtualPad()
     {
@@ -108,11 +140,13 @@ internal sealed class VirtualPad : IDisposable
         {
             pad = client.CreateXbox360Controller();
             pad.AutoSubmitReport = false;
+            pad.FeedbackReceived += OnFeedback;
             pad.Connect();
             lock (OwnGate) Outputs.Add(this);
         }
         catch
         {
+            try { pad?.Disconnect(); } catch (Exception) { /* Release the bus even after a partial connection. */ }
             client.Dispose();
             throw;
         }
@@ -120,6 +154,7 @@ internal sealed class VirtualPad : IDisposable
 
     internal void Update(PadState state)
     {
+        if (pad is null) return;
         pad.ButtonState = state.Buttons;
         pad.LeftTrigger = state.LT;
         pad.RightTrigger = state.RT;
@@ -132,12 +167,13 @@ internal sealed class VirtualPad : IDisposable
 
     public void Dispose()
     {
+        Vibration = null;
         lock (OwnGate)
         {
             try
             {
                 try { Update(default); }
-                finally { pad.Disconnect(); }
+                finally { pad?.Disconnect(); }
             }
             finally
             {

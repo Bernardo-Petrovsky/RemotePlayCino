@@ -13,18 +13,23 @@ internal sealed partial class RemotePlayForm
         hostEncoder.SelectedIndex, Math.Max(0, hostDisplay.SelectedIndex),
         audioDeviceIds[Math.Max(0, hostAudioDevice.SelectedIndex)], (int)hostIdle.Value, hostLock.Checked,
         hostLocal1440.Checked, hostAudioMode.SelectedIndex, hostAudioApplication.SelectedItem as AudioApplication,
-        hostApprove.Checked, MousePriority: hostMousePriority);
+        hostApprove.Checked, MousePriority: hostMousePriority, Capture: (NvidiaCapture)hostCapture.SelectedIndex);
 
     private void InitializeLiveSettings()
     {
-        foreach (ComboBox box in new[] { hostBandwidth, hostMaxFps, hostEncoder, hostDisplay, hostAudioDevice, hostAudioMode, hostAudioApplication })
+        foreach (ComboBox box in new[] { hostBandwidth, hostMaxFps, hostEncoder, hostCapture, hostDisplay, hostAudioDevice, hostAudioMode, hostAudioApplication })
             box.SelectedIndexChanged += (_, _) => MarkHostChanges();
         foreach (CheckBox box in new[] { hostAudio, hostInput, hostApprove, hostLock, hostLocal1440 })
             box.CheckedChanged += (_, _) => MarkHostChanges();
         hostIdle.ValueChanged += (_, _) => MarkHostChanges();
+        hostEncoder.SelectedIndexChanged += (_, _) => UpdateHostCaptureAvailability();
+        UpdateHostCaptureAvailability();
         applyHostChanges.Click += (_, _) => ApplyHostChanges();
         applyHostChanges.Enabled = false;
     }
+
+    private void UpdateHostCaptureAvailability() =>
+        hostCapture.Enabled = (VideoEncoder)hostEncoder.SelectedIndex is VideoEncoder.Automatic or VideoEncoder.Nvidia;
 
     private void MarkHostChanges()
     {

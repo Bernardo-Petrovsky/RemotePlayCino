@@ -1,7 +1,30 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using NAudio.Wave;
 
 namespace RemotePlay;
+
+internal sealed class ClientAudioLevel
+{
+    private int volume = 100;
+    private int muted;
+    internal int Volume { get => Volatile.Read(ref volume); set => Volatile.Write(ref volume, Math.Clamp(value, 0, 100)); }
+    internal bool Muted { get => Volatile.Read(ref muted) != 0; set => Volatile.Write(ref muted, value ? 1 : 0); }
+
+    internal void Apply(Span<byte> pcm)
+    {
+        int gain = Muted ? 0 : Volume;
+        if (gain == 100) return;
+        if (gain == 0)
+        {
+            pcm.Clear();
+            return;
+        }
+        Span<short> samples = MemoryMarshal.Cast<byte, short>(pcm);
+        for (int i = 0; i < samples.Length; i++)
+            samples[i] = (short)(samples[i] * gain / 100);
+    }
+}
 
 // Stream reads may end inside a PCM sample. Only complete interleaved frames reach the speaker.
 internal sealed class PcmPlaybackBuffer : IWaveProvider
@@ -11,13 +34,16 @@ internal sealed class PcmPlaybackBuffer : IWaveProvider
     private readonly byte[] partial;
     private readonly int recoveryBytes;
     private int pending;
+    private readonly ClientAudioLevel? level;
 
-    internal PcmPlaybackBuffer(WaveFormat format, int capacityMilliseconds = 120, int recoveryMilliseconds = 40)
+    internal PcmPlaybackBuffer(WaveFormat format, int capacityMilliseconds = 120, int recoveryMilliseconds = 40,
+        ClientAudioLevel? level = null)
     {
         if (format.Encoding != WaveFormatEncoding.Pcm || format.BitsPerSample != 16 || format.Channels is < 1 or > 2)
             throw new ArgumentException("Se requiere audio PCM de 16 bits mono o estéreo.", nameof(format));
         if (capacityMilliseconds < 1 || recoveryMilliseconds < 1 || recoveryMilliseconds > capacityMilliseconds)
             throw new ArgumentOutOfRangeException(nameof(capacityMilliseconds));
+        this.level = level;
         int capacity = BytesFor(format, capacityMilliseconds);
         recoveryBytes = Math.Min(capacity, BytesFor(format, recoveryMilliseconds));
         partial = new byte[format.BlockAlign];
@@ -71,11 +97,11 @@ internal sealed class PcmPlaybackBuffer : IWaveProvider
         _ = buffer.AsSpan(offset, count); // Validate before consuming queued data.
         if (count % partial.Length != 0)
             throw new ArgumentException("La reproducción debe pedir fotogramas de audio completos.", nameof(count));
+        int received;
         lock (gate)
-        {
-            int received = playback.Read(buffer, offset, count);
-            buffer.AsSpan(offset + received, count - received).Clear();
-            return count;
-        }
+            received = playback.Read(buffer, offset, count);
+        level?.Apply(buffer.AsSpan(offset, received));
+        buffer.AsSpan(offset + received, count - received).Clear();
+        return count;
     }
 }

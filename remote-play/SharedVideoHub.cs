@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Threading.Channels;
+using System.Diagnostics;
 
 namespace RemotePlay;
 
@@ -11,18 +12,20 @@ internal sealed class SharedVideoHub
     private readonly Lock gate = new();
     private readonly Dictionary<Profile, Feed> feeds = [];
 
-    internal readonly record struct Profile(Size Size, int Fps, int Mbps, int Display, int Encoder);
+    internal readonly record struct Profile(Size Size, int Fps, int Mbps, int Display, int Encoder, NvidiaCapture Capture = NvidiaCapture.Automatic);
 
     internal async Task<bool> TrySendAsync(Profile profile, Stream video, Action<string> status,
-        Func<Feed, CancellationToken, Task> capture, CancellationToken stop)
+        Func<Feed, CancellationToken, Task> capture, CancellationToken stop, TimeSpan? writeStallLimit = null,
+        Action? abortWriteOnStall = null, Action? trackSentFrames = null, Action? sentFrame = null)
     {
+        TimeSpan writeLimit = writeStallLimit ?? WriteStallLimit;
         var subscriber = new Subscriber();
         Feed feed;
         lock (gate)
         {
             if (!feeds.TryGetValue(profile, out feed!))
             {
-                feed = new Feed(gate);
+                feed = new Feed(gate, profile);
                 feeds.Add(profile, feed);
                 feed.Subscribers.Add(subscriber);
                 feed.Worker = Task.Run(() => CaptureAsync(profile, feed, capture), CancellationToken.None);
@@ -34,26 +37,56 @@ internal sealed class SharedVideoHub
         try
         {
             if (!await subscriber.Packets.Reader.WaitToReadAsync(stop))
+            {
+                if (feed.Interruption is not null)
+                    throw new VideoCaptureInterruptedException(feed.Interruption);
                 return false;
+            }
 
             var header = new byte[5];
             header[0] = VideoFeed.SharedH264;
             BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(1), (ushort)profile.Size.Width);
             BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(3), (ushort)profile.Size.Height);
+            await using var progress = new VideoTransferMonitor("envío QUIC", Describe(profile), stop,
+                stall: PerformanceMetrics.Stall.Send);
             using var writing = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            writing.CancelAfter(WriteStallLimit);
-            await video.WriteAsync(header, writing.Token);
-            status(feed.Codec);
-            await foreach (byte[] packet in subscriber.Packets.Reader.ReadAllAsync(stop))
+            using var aborting = writing.Token.Register(() =>
             {
-                writing.CancelAfter(WriteStallLimit);
-                await video.WriteAsync(packet, writing.Token);
+                if (stop.IsCancellationRequested || abortWriteOnStall is null) return;
+                try { abortWriteOnStall(); }
+                catch (ObjectDisposedException) { /* The stream already closed. */ }
+                catch (IOException) { /* The connection already closed. */ }
+            });
+            await WriteAsync(header);
+            status(feed.Codec);
+            trackSentFrames?.Invoke();
+            await foreach (Packet packet in subscriber.Packets.Reader.ReadAllAsync(stop))
+            {
+                await WriteAsync(packet.Data);
+                if (packet.HasFrame) sentFrame?.Invoke();
             }
-            throw new EndOfStreamException("La captura de video compartida se detuvo.");
+            throw new VideoCaptureInterruptedException(feed.Interruption);
+
+            async ValueTask WriteAsync(ReadOnlyMemory<byte> packet)
+            {
+                writing.CancelAfter(writeLimit);
+                try
+                {
+                    // Canceling WriteAsync itself resets QUIC with the default code (0).
+                    // For recoverable channels, send the replacement code first instead.
+                    await progress.WriteAsync(video, packet, abortWriteOnStall is null ? writing.Token : stop);
+                }
+                catch (Exception ex) when (!stop.IsCancellationRequested && writing.IsCancellationRequested &&
+                    ex is IOException or OperationCanceledException)
+                {
+                    throw new VideoSendStalledException(writeLimit, ex);
+                }
+                finally { writing.CancelAfter(Timeout.InfiniteTimeSpan); }
+            }
         }
         catch (OperationCanceledException ex) when (!stop.IsCancellationRequested)
         {
-            throw new TimeoutException($"El envío de video al invitado no pudo avanzar durante {WriteStallLimit.TotalSeconds:0} segundos.", ex);
+            throw new VideoSendStalledException(writeLimit, ex);
         }
         finally
         {
@@ -83,6 +116,7 @@ internal sealed class SharedVideoHub
         catch (OperationCanceledException) when (feed.Stop.IsCancellationRequested) { /* Last guest left. */ }
         catch (Exception ex)
         {
+            feed.Interruption = ex;
             ConnectionLog.Write("Anfitrión", "Captura de video compartida", ex);
             Trace.Note($"Captura compartida terminada. {ex.Message}");
         }
@@ -103,28 +137,37 @@ internal sealed class SharedVideoHub
             feeds.Remove(profile);
     }
 
+    internal readonly record struct Packet(byte[] Data, bool HasFrame);
+
     internal sealed class Subscriber
     {
         // A decoder may take several hundred milliseconds to start. A full queue resumes at a keyframe.
-        internal Channel<byte[]> Packets { get; } = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
+        internal Channel<Packet> Packets { get; } = Channel.CreateBounded<Packet>(new BoundedChannelOptions(64)
             { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
         internal bool Started;
         internal bool WaitingForKeyframe = true;
     }
 
-    internal sealed class Feed(Lock gate)
+    private static string Describe(Profile profile) =>
+        $"{profile.Size.Width}x{profile.Size.Height}, {profile.Fps} FPS, {profile.Mbps} Mbps";
+
+    internal sealed class Feed(Lock gate, Profile profile)
     {
         private const int TagHeaderSize = 11;
         private const int MaxTagBytes = 4 * 1024 * 1024;
         internal List<Subscriber> Subscribers { get; } = [];
         internal CancellationTokenSource Stop { get; } = new();
         internal Task Worker { get; set; } = Task.CompletedTask;
+        internal Exception? Interruption { get; set; }
         internal string Codec { get; private set; } = "H.264";
 
         // FFmpeg writes an FLV header, the AVC configuration and complete video tags.
         // Each new viewer starts at a live keyframe with the latest decoder configuration.
-        internal async Task ReadAsync(Stream source, ReadOnlyMemory<byte> prefix, string codec, CancellationToken stop)
+        internal async Task ReadAsync(Stream source, ReadOnlyMemory<byte> prefix, string codec, CancellationToken stop,
+            Action? interruptCapture = null)
         {
+            await using var progress = new VideoTransferMonitor("captura FFmpeg", $"{codec}; {Describe(profile)}", stop,
+                interruptCapture: interruptCapture);
             var header = new byte[13];
             await ReadExactlyAsync(header);
             if (!header.AsSpan(0, 4).SequenceEqual("FLV\u0001"u8) || BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(5)) != 9)
@@ -132,6 +175,11 @@ internal sealed class SharedVideoHub
             Codec = codec + " · compartido";
             byte[]? config = null;
             var tagHeader = new byte[TagHeaderSize];
+            long previousFrame = 0, nextReport = 0, frameNumber = 0;
+            TimeSpan longestGap = TimeSpan.Zero;
+            int gapCount = 0;
+            uint previousPts = 0;
+            TimeSpan warningGap = TimeSpan.FromMilliseconds(Math.Max(50, 3000.0 / profile.Fps));
             while (!stop.IsCancellationRequested)
             {
                 await ReadExactlyAsync(tagHeader);
@@ -149,7 +197,34 @@ internal sealed class SharedVideoHub
                     Publish(header, config, tag, false, configuration: true);
                 }
                 else if (config is not null && tag[TagHeaderSize + 1] == 1)
-                    Publish(header, config, tag, (tag[TagHeaderSize] >> 4) == 1, configuration: false);
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    uint pts = ((uint)tagHeader[7] << 24) | ((uint)tagHeader[4] << 16) |
+                        ((uint)tagHeader[5] << 8) | tagHeader[6];
+                    bool keyframe = (tag[TagHeaderSize] >> 4) == 1;
+                    frameNumber++;
+                    TimeSpan gap = previousFrame == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(previousFrame, now);
+                    PerformanceMetrics.RecordEncoded(gap);
+                    if (gap >= warningGap)
+                    {
+                        PerformanceMetrics.CaptureGap();
+                        gapCount++;
+                        if (gap > longestGap) longestGap = gap;
+                        if (now >= nextReport)
+                        {
+                            string warning = $"Anfitrión · intervalo a la salida de FFmpeg antes de QUIC: {gap.TotalMilliseconds:0.0} ms; " +
+                                $"{Describe(profile)}; cuadro={frameNumber}; PTS anterior={previousPts} ms, actual={pts} ms; " +
+                                $"paquete={tag.Length} bytes; clave={keyframe}; intervalos largos={gapCount}; máximo del tramo={longestGap.TotalMilliseconds:0.0} ms.";
+                            ThreadPool.QueueUserWorkItem(static text => ConnectionLog.Note(text), warning, preferLocal: false);
+                            nextReport = now + 5 * Stopwatch.Frequency;
+                            gapCount = 0;
+                            longestGap = TimeSpan.Zero;
+                        }
+                    }
+                    previousFrame = now;
+                    previousPts = pts;
+                    Publish(header, config, tag, keyframe, configuration: false);
+                }
             }
 
             async ValueTask ReadExactlyAsync(Memory<byte> destination)
@@ -157,7 +232,7 @@ internal sealed class SharedVideoHub
                 int buffered = Math.Min(destination.Length, prefix.Length);
                 prefix[..buffered].CopyTo(destination);
                 prefix = prefix[buffered..];
-                await source.ReadExactlyAsync(destination[buffered..], stop);
+                await progress.ReadExactlyAsync(source, destination[buffered..], stop);
             }
         }
 
@@ -174,14 +249,17 @@ internal sealed class SharedVideoHub
                         if (!keyframe || configuration)
                             continue;
                         byte[] start = subscriber.Started ? resume ??= [.. config, .. tag] : initial ??= [.. header, .. config, .. tag];
-                        if (subscriber.Packets.Writer.TryWrite(start))
+                        if (subscriber.Packets.Writer.TryWrite(new Packet(start, true)))
                         {
                             subscriber.Started = true;
                             subscriber.WaitingForKeyframe = false;
                         }
                     }
-                    else if (!subscriber.Packets.Writer.TryWrite(tag))
+                    else if (!subscriber.Packets.Writer.TryWrite(new Packet(tag, !configuration)))
+                    {
+                        PerformanceMetrics.SendDrop();
                         subscriber.WaitingForKeyframe = true;
+                    }
                 }
             }
         }

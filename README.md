@@ -2,6 +2,8 @@
 
 Portable screen, audio and gamepad sharing for Windows, with access controlled by the host.
 
+Source candidate: **0.15.0**. See the [release draft](docs/release-0.15.0.md) and [current controller limits](docs/ocho-mandos-0.15.0.md). The host admits eight guests and creates Xbox 360 virtual controllers; XInput exposes four slots. Extra controllers require a consumer such as the local NextSync xusb reader. Virtual DS4, direct NextSync output and per-guest output selection are absent from this source. Motion/identity forwarding is limited to XInput slots 0–3. Parsec can coexist, but input is not deduplicated across applications.
+
 RemotePlayCino captures a Windows display, encodes video locally and sends it directly to invited guests over QUIC. Guests can send gamepad, keyboard and mouse input when the host permits it. Connections use an access code, and the host can require manual admission and manage each guest's input permissions.
 
 ## Download and use

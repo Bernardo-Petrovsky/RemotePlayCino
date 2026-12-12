@@ -31,20 +31,21 @@ internal sealed class LiveHostSettings
         }
     }
 
-    internal void Register(GuestSession guest)
+    internal void Register(GuestSession guest, bool preservePermissions = false)
     {
         lock (gate)
         {
             guests.Add(guest);
-            guest.SetPermission(GuestDevices.Desktop, current.Options.Input);
+            if (!preservePermissions || !current.Options.Input)
+                guest.SetPermission(GuestDevices.Desktop, current.Options.Input);
         }
     }
 
     internal void Unregister(GuestSession guest) { lock (gate) guests.Remove(guest); }
 
     internal static bool SameVideo(HostOptions a, HostOptions b) =>
-        (a.BandwidthMbps, a.MaxFps, a.Encoder, a.Display, a.LimitLocal1440) ==
-        (b.BandwidthMbps, b.MaxFps, b.Encoder, b.Display, b.LimitLocal1440);
+        (a.BandwidthMbps, a.MaxFps, a.Encoder, a.Display, a.LimitLocal1440, a.Capture) ==
+        (b.BandwidthMbps, b.MaxFps, b.Encoder, b.Display, b.LimitLocal1440, b.Capture);
 
     private static bool SameAudio(HostOptions a, HostOptions b) =>
         (a.Audio, a.AudioDevice, a.AudioMode, a.AudioApplication?.ProcessId, a.AudioApplication?.Started) ==

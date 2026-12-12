@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ProductionSourcesRoot Condition="'$(ProductionSourcesRoot)' == ''">$(MSBuildThisFileDirectory)../../remote-play</ProductionSourcesRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="System.Drawing" />
+    <Compile Include="$(ProductionSourcesRoot)/SharedVideoHub.cs" Link="SharedVideoHub.cs" />
+    <Compile Include="$(ProductionSourcesRoot)/PerformanceMetrics.cs" Link="PerformanceMetrics.cs" />
+    <Compile Include="$(ProductionSourcesRoot)/VideoStreamLifetime.cs" Link="VideoStreamLifetime.cs" />
+    <Compile Include="$(ProductionSourcesRoot)/VideoTransferMonitor.cs" Link="VideoTransferMonitor.cs"
+             Condition="Exists('$(ProductionSourcesRoot)/VideoTransferMonitor.cs')" />
+  </ItemGroup>
+</Project>

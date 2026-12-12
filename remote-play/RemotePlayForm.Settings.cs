@@ -20,6 +20,7 @@ internal sealed partial class RemotePlayForm
             HostBandwidth = Qualities.BandwidthOptions[hostBandwidth.SelectedIndex],
             HostMaxFps = Qualities.FpsOptions[hostMaxFps.SelectedIndex],
             HostEncoder = hostEncoder.SelectedIndex,
+            HostCapture = hostCapture.SelectedIndex,
             HostDisplay = hostDisplay.SelectedIndex >= 0 ? displayIds[hostDisplay.SelectedIndex] : null,
             HostAudioDevice = audioDeviceIds[hostAudioDevice.SelectedIndex],
             HostAudioMode = hostAudioMode.SelectedIndex,
@@ -41,7 +42,12 @@ internal sealed partial class RemotePlayForm
             ClientControllerKey = controllerKey ?? "",
             ClientControllerName = controllerName,
             ClientNintendoLetters = nintendoLetters.Checked,
+            ClientDeadZoneLeft = deadLeft.Value,
+            ClientDeadZoneRight = deadRight.Value,
+            ClientDeadZoneTriggers = deadTriggers.Value,
             ClientAudio = clientAudio.Checked,
+            ClientVolume = clientAudioLevel.Volume,
+            ClientMuted = clientAudioLevel.Muted,
             ClientInput = clientInput.Checked
         };
 
@@ -65,6 +71,7 @@ internal sealed partial class RemotePlayForm
         Select(hostBandwidth, Array.IndexOf(Qualities.BandwidthOptions, settings.HostBandwidth ?? -1));
         Select(hostMaxFps, Array.IndexOf(Qualities.FpsOptions, settings.HostMaxFps ?? -1));
         Select(hostEncoder, settings.HostEncoder);
+        Select(hostCapture, settings.HostCapture);
         Select(hostDisplay, displayIds.FindIndex(id => id == settings.HostDisplay));
         Select(hostAudioDevice, audioDeviceIds.IndexOf(settings.HostAudioDevice));
         SetNumber(hostIdle, settings.HostIdle);
@@ -83,6 +90,8 @@ internal sealed partial class RemotePlayForm
         Select(clientFps, Array.IndexOf(Qualities.FpsOptions, settings.ClientFps ?? -1));
         Select(clientDecoder, settings.ClientDecoder);
         clientAudio.Checked = settings.ClientAudio;
+        clientAudioLevel.Volume = settings.ClientVolume;
+        clientAudioLevel.Muted = settings.ClientMuted;
         clientInput.Checked = settings.ClientInput;
     }
 

@@ -80,6 +80,7 @@ internal sealed partial class RemotePlayForm : Form
     private readonly CheckBox hostLocal1440 = new() { Text = "Limitar 1440p a 60 FPS con 4 invitados en este PC" };
     private readonly List<string?> audioDeviceIds = [];
     private readonly ComboBox hostEncoder = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 115 };
+    private readonly ComboBox hostCapture = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private Channel<byte[]>? inputQueue;
     private readonly VideoSurface video = new() { Dock = DockStyle.Fill };
     private readonly System.Windows.Forms.Timer updateUi = new() { Interval = 125 };
@@ -87,25 +88,36 @@ internal sealed partial class RemotePlayForm : Form
     private CancellationTokenSource? clientStop;
     private const int MaxReconnects = 5;
     private int reconnectAttempts;
-    private bool reconnectPending;
+    private CancellationTokenSource? reconnectDelay;
+    private bool reconnectPending => reconnectDelay is not null;
+    private GuestResumeState resumeState = new();
     private Task hostTask = Task.CompletedTask;
     private Task clientTask = Task.CompletedTask;
     private VideoFrame? pendingFrame;
+    private readonly ClientAudioLevel clientAudioLevel = new();
     private int renderQueued;
     private int framesPresented;
     private string clientCodec = "";
     private sealed record NetworkSample(double Milliseconds, bool PadActive, long ReceivedAt);
     private NetworkSample? networkSample;
+    private GuestPerformance? outboundPerformance;
     private GuestDevices hostDesktopPermissions;
     private bool liveDesktopPermissions;
     private readonly Stopwatch fpsInterval = Stopwatch.StartNew();
     private bool closing;
     private bool readyToClose;
 
-    internal RemotePlayForm(string? preferencesPath = null)
+    private readonly Action<HostNotice> playHostNotice;
+
+    internal RemotePlayForm(string? preferencesPath = null, Action<HostNotice>? hostNotice = null)
     {
+        playHostNotice = hostNotice ?? HostNotificationAudio.Play;
         settingsPath = preferencesPath ?? AppSettings.DefaultPath;
-        Text = $"{AppBrand.Name} · {Application.ProductVersion.Split('+')[0]}";
+        string version = Application.ProductVersion;
+        string displayVersion = version.Contains("+diagnostico.", StringComparison.Ordinal)
+            ? version.Replace("+diagnostico.", " · prueba QUIC ", StringComparison.Ordinal)
+            : version.Split('+')[0];
+        Text = $"{AppBrand.Name} · {displayVersion}";
         AppBrand.ApplyIcon(this);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Segoe UI", 11);
@@ -113,23 +125,28 @@ internal sealed partial class RemotePlayForm : Form
         MinimumSize = new Size(900, 540);
         StartPosition = FormStartPosition.CenterScreen;
 
+        // Built in one pass: the tree is attached at the end of BuildLayout, so adding each control no longer re-lays out the window.
+        SuspendLayout();
         BuildLayout();
+        ResumeLayout(true);
         StartUpdateCheck();
         ConfigurePublicAddress();
         video.InputSink = packet => Volatile.Read(ref inputQueue)?.Writer.TryWrite(packet);
 
         clientResolution.Items.AddRange(Qualities.Resolutions.Select(item => (object)item.Name).ToArray());
-        clientResolution.SelectedIndex = 0;
+        clientResolution.SelectedIndex = 1;
         clientFps.Items.AddRange(Qualities.FpsOptions.Select(item => (object)$"{item} FPS").ToArray());
-        clientFps.SelectedIndex = 1;
-        clientDecoder.Items.AddRange(["Software", "Hardware (D3D11)", "Hardware (NVIDIA CUDA)"]);
-        clientDecoder.SelectedIndex = 0;
+        clientFps.SelectedIndex = Qualities.FpsOptions.Length - 1;
+        clientDecoder.Items.AddRange(["Software", "Hardware (D3D11)", "Hardware (NVIDIA CUDA)", "Automático"]);
+        clientDecoder.SelectedIndex = (int)VideoDecoder.Automatic;
         hostBandwidth.Items.AddRange(Qualities.BandwidthOptions.Select(item => (object)$"{item} Mbps").ToArray());
         hostBandwidth.SelectedIndex = 3;
         hostMaxFps.Items.AddRange(Qualities.FpsOptions.Select(item => (object)$"{item} FPS").ToArray());
         hostMaxFps.SelectedIndex = Qualities.FpsOptions.Length - 1;
-        hostEncoder.Items.AddRange(["Automático", "NVIDIA NVENC", "CPU (x264)"]);
+        hostEncoder.Items.AddRange(["Automático", "NVIDIA NVENC", "CPU (x264)", "AMD AMF"]);
         hostEncoder.SelectedIndex = 0;
+        hostCapture.Items.AddRange(["Automática", "Windows Graphics Capture (gfxcapture)", "Desktop Duplication (ddagrab)"]);
+        hostCapture.SelectedIndex = 0;
         FillDisplayAndAudioLists();
         InitializeAudioSelection();
         hostButton.Click += (_, _) =>
@@ -143,9 +160,8 @@ internal sealed partial class RemotePlayForm : Form
         {
             if (reconnectPending)
             {
-                reconnectPending = false;
-                clientStatus.Text = "Desconectado";
-                clientButton.Text = "Conectar";
+                CancelReconnect();
+                CloseViewer();
             }
             else if (clientStop is { } stop)
             {
@@ -155,6 +171,7 @@ internal sealed partial class RemotePlayForm : Form
             else
             {
                 reconnectAttempts = 0;
+                resumeState = new GuestResumeState();
                 clientTask = StartClientAsync();
             }
         };
@@ -344,7 +361,7 @@ internal sealed partial class RemotePlayForm : Form
         }
     }
 
-    private async Task StartClientAsync()
+    private async Task StartClientAsync(bool automatic = false)
     {
         if (clientStop is not null)
             return;
@@ -399,10 +416,15 @@ internal sealed partial class RemotePlayForm : Form
             {
                 if (ReferenceEquals(clientStop, stop))
                     video.CaptureInput = allowed;
-            }), GuestSession.CleanName(clientName.Text), clientInput.Checked);
+            }), GuestSession.CleanName(clientName.Text), clientInput.Checked, () => Volatile.Read(ref outboundPerformance),
+            Path.Combine(AppStorage.ProfileDirectory, "DiagnosticoQUIC"),
+            PollMotion: () => controllers?.PollMotion(), Rumble: (left, right) => controllers?.Rumble(left, right), Resume: resumeState, AudioLevel: clientAudioLevel,
+            PollIdentity: () => controllers?.PollIdentity());
         Volatile.Write(ref inputQueue, input);
-        bool lostConnection = false;
+        bool lostConnection = automatic;
+        bool retry = false;
         long connectedAt = 0;
+        long firstFrameAt = 0;
         video.CaptureInput = false;
         activeClientProfile = ReadClientProfile();
         clientConnected = false;
@@ -427,12 +449,21 @@ internal sealed partial class RemotePlayForm : Form
                 {
                     if (!ReferenceEquals(clientStop, stop)) return;
                     clientConnected = true;
-                    connectedAt = Environment.TickCount64;
+                    if (connectedAt == 0)
+                    {
+                        connectedAt = Environment.TickCount64;
+                        ConnectionLog.Note(automatic ? "Cliente · conexión recuperada; visor abierto." : "Cliente · sesión conectada.");
+                    }
                     MarkClientChanges();
                     clientStatus.Text = "Conectado";
                     OpenViewer();
                 }),
-                QueueFrame, () => controllers?.Poll(), stop.Token,
+                frame =>
+                {
+                    if (Volatile.Read(ref firstFrameAt) == 0)
+                        Interlocked.CompareExchange(ref firstFrameAt, Stopwatch.GetTimestamp(), 0);
+                    QueueFrame(frame);
+                }, () => controllers?.Poll(), stop.Token,
                 codec => Post(() => clientCodec = codec), options,
                 text => Post(() => clientExtras.Text = text),
                 stage => Post(() =>
@@ -447,6 +478,8 @@ internal sealed partial class RemotePlayForm : Form
                         _ => "Acceso autorizado. Esperando video…"
                     };
                 })), stop.Token);
+            lostConnection |= clientConnected;
+            clientStatus.Text = stop.IsCancellationRequested ? "Desconectado" : "Terminó el video del anfitrión";
         }
         catch (Exception) when (stop.IsCancellationRequested)
         {
@@ -454,34 +487,36 @@ internal sealed partial class RemotePlayForm : Form
         }
         catch (AuthenticationException)
         {
+            lostConnection = false;
             clientStatus.Text = "El código no coincide con el anfitrión";
         }
-        catch (EndOfStreamException)
+        catch (GuestAccessRejectedException ex)
         {
-            clientStatus.Text = "El anfitrión cerró la sesión";
-        }
-        catch (OperationCanceledException)
-        {
-            clientStatus.Text = "Se agotó el tiempo de espera";
-            lostConnection = clientConnected;
+            lostConnection = false;
+            clientStatus.Text = ex.Message;
         }
         catch (Exception ex)
         {
-            clientStatus.Text = ex.Message;
-            lostConnection = clientConnected;
+            clientStatus.Text = ex is OperationCanceledException ? "Se agotó el tiempo de espera" : ex.Message;
+            lostConnection |= clientConnected;
         }
         finally
         {
+            long videoStarted = Volatile.Read(ref firstFrameAt);
+            if (videoStarted != 0 && Stopwatch.GetElapsedTime(videoStarted) >= TimeSpan.FromSeconds(5))
+                reconnectAttempts = 0;
+            retry = lostConnection && !stop.IsCancellationRequested && !closing && reconnectAttempts < MaxReconnects;
             clientStop = null;
             clientConnected = false;
             liveDesktopPermissions = false;
             hostDesktopPermissions = GuestDevices.None;
-            CloseViewer();
+            if (!retry) CloseViewer();
             Interlocked.Exchange(ref pendingFrame, null)?.Dispose();
             video.SetFrame(null);
-            video.SetPlaceholder("Conecta con el anfitrión para ver su pantalla");
+            video.SetPlaceholder(retry ? "Conexión interrumpida. Reconectando…" : "Conecta con el anfitrión para ver su pantalla");
             clientCodec = "";
             Volatile.Write(ref networkSample, null);
+            Volatile.Write(ref outboundPerformance, null);
             framesPresented = 0;
             clientVideo.Text = "Video sin señal";
             video.CaptureInput = false;
@@ -495,23 +530,36 @@ internal sealed partial class RemotePlayForm : Form
             MarkClientChanges();
         }
 
-        // A drop in the middle of a session is retried by itself; a stable session earns back the attempts.
-        if (connectedAt != 0 && Environment.TickCount64 - connectedAt > 60_000)
-            reconnectAttempts = 0;
-        if (lostConnection && !closing && reconnectAttempts < MaxReconnects)
+        if (!retry) return;
+        using var delay = new CancellationTokenSource();
+        reconnectDelay = delay;
+        reconnectAttempts++;
+        string message = $"Conexión perdida. Reconectando ({reconnectAttempts}/{MaxReconnects})…";
+        ConnectionLog.Note($"Cliente · {message}");
+        clientButton.Text = "Cancelar";
+        clientStatus.Text = message;
+        viewer?.SetStatus(message, GuestDevices.None, false);
+        SetClientConnectionFields(readOnly: true);
+        try
         {
-            reconnectAttempts++;
-            ConnectionLog.Note($"Cliente · conexión perdida; reconexión automática {reconnectAttempts}/{MaxReconnects}.");
-            reconnectPending = true;
-            clientButton.Text = "Cancelar";
-            clientStatus.Text = $"Conexión perdida. Reconectando ({reconnectAttempts}/{MaxReconnects})…";
-            await Task.Delay(2000);
-            if (reconnectPending && !closing)
+            await Task.Delay(TimeSpan.FromSeconds(Math.Min(reconnectAttempts, 4)), delay.Token);
+            if (!closing && ReferenceEquals(reconnectDelay, delay))
             {
-                reconnectPending = false;
-                clientTask = StartClientAsync();
+                reconnectDelay = null;
+                clientTask = StartClientAsync(automatic: true);
             }
         }
+        catch (OperationCanceledException) when (delay.IsCancellationRequested) { /* The guest stopped reconnecting. */ }
+    }
+
+    private void CancelReconnect()
+    {
+        var pending = reconnectDelay;
+        reconnectDelay = null;
+        pending?.Cancel();
+        SetClientConnectionFields(readOnly: false);
+        clientStatus.Text = "Desconectado";
+        clientButton.Text = "Conectar";
     }
 
     private void RefreshDesktopInput()
@@ -549,7 +597,10 @@ internal sealed partial class RemotePlayForm : Form
                 }
                 dialog = CreateApprovalDialog(name, endpoint);
                 dialog.FormClosed += (_, _) => result.TrySetResult(dialog.DialogResult == DialogResult.Yes);
+                bool needsAttention = WindowState == FormWindowState.Minimized || !ContainsFocus;
                 dialog.Show(this);
+                if (needsAttention) FlashApprovalRequest();
+                playHostNotice(HostNotice.JoinRequest);
             });
             return await result.Task && !token.IsCancellationRequested;
         }
@@ -573,16 +624,59 @@ internal sealed partial class RemotePlayForm : Form
     {
         if (Interlocked.Exchange(ref pendingFrame, frame) is { } replaced)
         {
+            PerformanceMetrics.ViewerDrop();
             replaced.Dispose();
             if (Trace.Enabled) Trace.Log("client_frame_dropped", 1);
         }
         ScheduleFrame();
     }
 
+    // WinForms drains BeginInvoke callbacks in one dispatch. Give each frame a
+    // separate message so painting cannot keep later callbacks in that queue.
+    private const int PresentFrameMessage = 0x8015;
+    private IntPtr frameWindow;
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Volatile.Write(ref frameWindow, Handle);
+        if (Volatile.Read(ref pendingFrame) is not null)
+            ScheduleFrame();
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        Volatile.Write(ref frameWindow, IntPtr.Zero);
+        Volatile.Write(ref renderQueued, 0);
+        base.OnHandleDestroyed(e);
+    }
+
+    private static void SetText(Control control, string text)
+    {
+        if (!string.Equals(control.Text, text, StringComparison.Ordinal))
+            control.Text = text;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == PresentFrameMessage)
+            PresentLatestFrame();
+        else
+            base.WndProc(ref m);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostWindowMessage(IntPtr window, int message, IntPtr data, IntPtr extra);
+
     private void ScheduleFrame()
     {
-        if (Interlocked.Exchange(ref renderQueued, 1) == 0)
-            Post(PresentLatestFrame);
+        IntPtr handle = Volatile.Read(ref frameWindow);
+        if (handle == IntPtr.Zero || Interlocked.Exchange(ref renderQueued, 1) != 0)
+            return;
+        if (!PostWindowMessage(handle, PresentFrameMessage, IntPtr.Zero, IntPtr.Zero))
+            Volatile.Write(ref renderQueued, 0);
     }
 
     private void PresentLatestFrame()
@@ -599,21 +693,29 @@ internal sealed partial class RemotePlayForm : Form
 
     private void RefreshStatus()
     {
-        mousePriorityStatus.Text = hostMousePriority?.Active == true
+        // Labels change only when their text does: each change re-measures the card that holds them.
+        SetText(mousePriorityStatus, hostMousePriority?.Active == true
             ? "Tu mouse está al mando. El mouse de los invitados queda en pausa hasta un segundo después de soltarlo."
-            : "Tu mouse tiene prioridad. Los invitados pueden moverlo mientras tú no lo uses.";
+            : "Tu mouse tiene prioridad. Los invitados pueden moverlo mientras tú no lo uses.");
+        UpdateActionBar();
         if (fpsInterval.Elapsed.TotalSeconds >= 1)
         {
+            NetworkSample? sample = Volatile.Read(ref networkSample);
+            if (sample is not null && Stopwatch.GetElapsedTime(sample.ReceivedAt) > TimeSpan.FromSeconds(3))
+                sample = null;
+            RefreshPerformance((int)fpsInterval.ElapsedMilliseconds, video.FrameSize, sample?.Milliseconds);
+            RefreshGuestPerformance();
+            double displayedFps = framesPresented / fpsInterval.Elapsed.TotalSeconds;
+            if (clientConnected)
+                Volatile.Write(ref outboundPerformance, new GuestPerformance(displayedFps, sample?.Milliseconds, Stopwatch.GetTimestamp()));
             if (video.FrameSize is { } size)
             {
-                clientVideo.Text = $"{clientCodec}  ·  {size.Width} × {size.Height}  ·  {framesPresented / fpsInterval.Elapsed.TotalSeconds:0} FPS";
-                NetworkSample? sample = Volatile.Read(ref networkSample);
-                if (sample is not null && Stopwatch.GetElapsedTime(sample.ReceivedAt) > TimeSpan.FromSeconds(3))
-                    sample = null;
+                string videoLine = $"{clientCodec}  ·  {size.Width} × {size.Height}  ·  {displayedFps:0} FPS";
                 if (sample is not null)
-                    clientVideo.Text += $"  ·  Red {sample.Milliseconds:0.0} ms";
+                    videoLine += $"  ·  Red {sample.Milliseconds:0.0} ms";
                 if (clientCodec == "JPEG" && !VideoFeed.HasFFmpeg)
-                    clientVideo.Text += "  ·  Falta la carpeta ffmpeg junto al programa";
+                    videoLine += "  ·  Falta la carpeta ffmpeg junto al programa";
+                SetText(clientVideo, videoLine);
                 bool? padActive = clientPad.SelectedIndex == 0 ? false : sample?.PadActive;
                 viewer?.SetStatus(clientVideo.Text, video.DesktopDevices, padActive);
             }
@@ -634,6 +736,7 @@ internal sealed partial class RemotePlayForm : Form
                 using Form notice = ShowClosingNotice();
                 Enabled = false;
                 await Task.Yield();
+                if (reconnectDelay is { } delay) await delay.CancelAsync();
                 Task stopHost = hostStop?.CancelAsync() ?? Task.CompletedTask;
                 Task stopClient = clientStop?.CancelAsync() ?? Task.CompletedTask;
                 Task stopControllers = controllers?.StopAsync() ?? Task.CompletedTask;

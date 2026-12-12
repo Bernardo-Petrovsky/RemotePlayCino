@@ -13,6 +13,7 @@ internal sealed record AppSettings
     public int? HostBandwidth { get; init; }
     public int? HostMaxFps { get; init; }
     public int? HostEncoder { get; init; }
+    public int? HostCapture { get; init; }
     public string? HostDisplay { get; init; }
     public string? HostAudioDevice { get; init; }
     public int HostAudioMode { get; init; }
@@ -34,7 +35,12 @@ internal sealed record AppSettings
     public string? ClientControllerKey { get; init; }
     public string? ClientControllerName { get; init; }
     public bool ClientNintendoLetters { get; init; }
+    public int ClientDeadZoneLeft { get; init; }
+    public int ClientDeadZoneRight { get; init; }
+    public int ClientDeadZoneTriggers { get; init; }
     public bool ClientAudio { get; init; }
+    public int ClientVolume { get; init; } = 100;
+    public bool ClientMuted { get; init; }
     public bool ClientInput { get; init; }
 
     internal static AppSettings? Load(string path)

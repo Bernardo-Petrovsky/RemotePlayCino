@@ -82,7 +82,7 @@ internal sealed partial class RemotePlayForm
         if (controllers?.Current.Error is { } error) { controllerHint.Text = error; return; }
         if (clientPad.SelectedItem is ControllerChoice { Device: NextSyncIdentity.NamedPad })
         {
-            controllerHint.Text = controllers.Current.Devices.Any(device => device is JoyConPair)
+            controllerHint.Text = controllers?.Current.Devices.Any(device => device is JoyConPair) == true
                 ? "NextSync gestiona los Joy-Con. Selecciona L + R en esta lista para enviar la pareja como un jugador."
                 : "NextSync gestiona esta entrada. Para una pareja, conecta ambos lados y activa su salida Xbox en NextSync.";
             return;

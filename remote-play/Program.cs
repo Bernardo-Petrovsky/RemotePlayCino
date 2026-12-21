@@ -94,6 +94,14 @@ internal sealed partial class RemotePlayForm : Form
     private Task hostTask = Task.CompletedTask;
     private Task clientTask = Task.CompletedTask;
     private VideoFrame? pendingFrame;
+    private Action<VideoFrame, long>? decodedFrameObserver;
+
+    // Explicitly enabled by the local diagnostic. Normal sessions do no timestamp or pixel inspection here.
+    internal void ObserveFrameTiming(Action<VideoFrame, long>? decoded, Action<VideoFrame, long>? drawn)
+    {
+        Volatile.Write(ref decodedFrameObserver, decoded);
+        video.DrawnObserver = drawn;
+    }
     private readonly ClientAudioLevel clientAudioLevel = new();
     private int renderQueued;
     private int framesPresented;
@@ -622,6 +630,8 @@ internal sealed partial class RemotePlayForm : Form
 
     private void QueueFrame(VideoFrame frame)
     {
+        if (Volatile.Read(ref decodedFrameObserver) is { } observer)
+            observer(frame, Stopwatch.GetTimestamp());
         if (Interlocked.Exchange(ref pendingFrame, frame) is { } replaced)
         {
             PerformanceMetrics.ViewerDrop();

@@ -78,6 +78,25 @@ internal sealed class VirtualPad : IDisposable
     private static readonly Lock OwnGate = new();
     private static readonly HashSet<VirtualPad> Outputs = [];
     private int ownSlot = -1;
+    private long nextSlotProbe;
+    // The bus address also identifies pads without an XInput slot. The pinned
+    // ViGEm client exposes the address only through its internal native binding.
+    internal int BusRoute { get; }
+    private static int ReadBusRoute(IXbox360Controller controller)
+    {
+        const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic;
+        try
+        {
+            var handle = controller.GetType().GetProperty("NativeHandle", hidden | System.Reflection.BindingFlags.Instance);
+            var index = typeof(ViGEmClient).GetMethod("vigem_target_get_index", hidden | System.Reflection.BindingFlags.Static);
+            if (handle?.GetValue(controller) is IntPtr ptr && ptr != IntPtr.Zero &&
+                index?.Invoke(null, [ptr]) is uint serial && serial is >= 1 and <= 127)
+                return 128 + (int)serial;
+        }
+        catch (Exception ex) { Trace.Note($"ViGEm: {ex.Message}"); }
+        Trace.Note("ViGEm sin identificador de bus. Movimiento limitado a XInput.");
+        return -1;
+    }
     // Vibration the game or NextSync writes to this pad (large motor, small motor); raised on a ViGEm thread.
     internal event Action<byte, byte>? Vibration;
     private void OnFeedback(object sender, Xbox360FeedbackReceivedEventArgs e) => Vibration?.Invoke(e.LargeMotor, e.SmallMotor);
@@ -90,6 +109,11 @@ internal sealed class VirtualPad : IDisposable
             if (pad is null) return -1;
             int cached = Volatile.Read(ref ownSlot);
             if (cached >= 0) return cached;
+            // Guests 5–8 normally never receive an XInput index. Keep forwarding
+            // bus motion without throwing a ViGEm exception on every sensor report.
+            long now = Stopwatch.GetTimestamp();
+            if (now < nextSlotProbe) return -1;
+            nextSlotProbe = now + Stopwatch.Frequency / 4;
             try
             {
                 int assigned = pad.UserIndex;
@@ -142,6 +166,7 @@ internal sealed class VirtualPad : IDisposable
             pad.AutoSubmitReport = false;
             pad.FeedbackReceived += OnFeedback;
             pad.Connect();
+            BusRoute = ReadBusRoute(pad);
             lock (OwnGate) Outputs.Add(this);
         }
         catch

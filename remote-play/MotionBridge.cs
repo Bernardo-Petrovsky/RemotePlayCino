@@ -18,7 +18,7 @@ internal sealed class MotionBridge : IDisposable
     internal static byte[] Encode(int slot, MotionSample sample)
     {
         var packet = new byte[PacketSize];
-        "RPM1"u8.CopyTo(packet);
+        (slot >= 129 ? "RPM2"u8 : "RPM1"u8).CopyTo(packet);
         packet[4] = (byte)slot;
         Span<byte> body = stackalloc byte[MotionSample.WireSize];
         MotionSample.Write(body, sample);
@@ -31,7 +31,7 @@ internal sealed class MotionBridge : IDisposable
     internal static byte[] EncodeIdentity(int slot, PadIdentity identity)
     {
         var packet = new byte[identity.Kind == PadKind.JoyCon ? 7 : 8];
-        "RPI1"u8.CopyTo(packet);
+        (slot >= 129 ? "RPI2"u8 : "RPI1"u8).CopyTo(packet);
         packet[4] = (byte)slot;
         packet[5] = (byte)identity.Generation;
         packet[6] = (byte)identity.Sides;
@@ -41,7 +41,7 @@ internal sealed class MotionBridge : IDisposable
 
     internal void SendIdentity(int slot, PadIdentity identity)
     {
-        if (slot is < 0 or > 3)
+        if (slot is not (>= 0 and <= 3 or >= 129 and <= 255))
             return;
         byte[] packet = EncodeIdentity(slot, identity);
         try { client.Send(packet, packet.Length, target); }
@@ -49,9 +49,20 @@ internal sealed class MotionBridge : IDisposable
         catch (ObjectDisposedException) { /* Closing. */ }
     }
 
+    // Explicit release avoids leaking a former guest's gyro and identity on slot reuse.
+    internal void Reset(int slot)
+    {
+        if (slot is not (>= 0 and <= 3 or >= 129 and <= 255)) return;
+        byte[] packet = slot >= 129 ? "RPR2\0"u8.ToArray() : "RPR1\0"u8.ToArray();
+        packet[4] = (byte)slot;
+        try { client.Send(packet, packet.Length, target); }
+        catch (SocketException) { /* Local listener unavailable. */ }
+        catch (ObjectDisposedException) { /* Closing. */ }
+    }
+
     internal void Send(int slot, MotionSample sample)
     {
-        if (slot is < 0 or > 3)
+        if (slot is not (>= 0 and <= 3 or >= 129 and <= 255))
             return;
         byte[] packet = Encode(slot, sample);
         try { client.Send(packet, packet.Length, target); }

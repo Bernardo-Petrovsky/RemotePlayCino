@@ -5,7 +5,8 @@ namespace RemotePlay;
 
 internal static class LiveAudioFeed
 {
-    internal static async Task SendAsync(Stream stream, LiveHostSettings settings, Action<string> status, CancellationToken stop)
+    internal static async Task SendAsync(Stream stream, LiveHostSettings settings, Action<string> status, CancellationToken stop,
+        SharedAudioHub? shared = null)
     {
         // One audio stream and one PCM format survive changes of source, filter and mute state.
         var header = new byte[] { AudioFeed.Tag, 1, 0, 0, 0, 0, 2 };
@@ -29,8 +30,12 @@ internal static class LiveAudioFeed
             {
                 try
                 {
-                    await AudioFeed.SendAsync(sink, true, status, captureStop.Token,
-                        options.AudioDevice, options.AudioMode, options.AudioApplication, standardFormat: true);
+                    if (shared is null)
+                        await AudioFeed.SendAsync(sink, true, status, captureStop.Token,
+                            options.AudioDevice, options.AudioMode, options.AudioApplication, standardFormat: true);
+                    else
+                        await shared.SendAsync(sink, true, status, captureStop.Token,
+                            options.AudioDevice, options.AudioMode, options.AudioApplication, standardFormat: true);
                 }
                 finally { packets.Writer.TryComplete(); }
             }, CancellationToken.None);

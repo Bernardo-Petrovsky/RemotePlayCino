@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace RemotePlay;
@@ -1015,6 +1016,7 @@ internal sealed partial class RemotePlayForm
         private Rectangle videoBounds;
         private (ushort X, ushort Y)? lastMousePosition;
         internal event Action? Presented;
+        internal Action<VideoFrame, long>? DrawnObserver;
         internal void SetPlaceholder(string value)
         {
             placeholder = value;
@@ -1074,6 +1076,8 @@ internal sealed partial class RemotePlayForm
             {
                 unpainted = false;
                 Trace.FramePainted();
+                if (DrawnObserver is { } observer)
+                    observer(frame, Stopwatch.GetTimestamp());
                 Presented?.Invoke();
             }
         }

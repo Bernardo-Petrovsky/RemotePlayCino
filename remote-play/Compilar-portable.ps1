@@ -3,7 +3,7 @@ param(
     [string]$DependenciesDirectory = '',
     [string]$OutputPath = '',
     [string]$PublicationDirectory = '',
-    [string]$WorkDirectory = (Join-Path $PSScriptRoot ('..\build\portable-' + [guid]::NewGuid().ToString('N').Substring(0,8)))
+    [string]$WorkDirectory = (Join-Path $PSScriptRoot '..\build\portable-current')
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'PortableBuildPaths.ps1')
@@ -13,7 +13,8 @@ $distRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\dist'))
 [xml]$project = Get-Content -LiteralPath $ProjectPath -Raw
 $version = @($project.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
 if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'La version del proyecto no tiene un formato valido.' }
-if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+$automatic = [string]::IsNullOrWhiteSpace($OutputPath)
+if ($automatic) {
     $OutputPath = Join-Path (Resolve-PortableOutputDirectory -DistRoot $distRoot -Version $version) 'RemotePlayCino.exe'
 }
 if ([string]::IsNullOrWhiteSpace($DependenciesDirectory)) {
@@ -22,6 +23,13 @@ if ([string]::IsNullOrWhiteSpace($DependenciesDirectory)) {
 $missing = @(Get-MissingPortableDependencies -Directory $DependenciesDirectory)
 if ($missing.Count -gt 0) { throw ('Faltan dependencias o licencias: ' + ($missing -join ', ')) }
 $workRoot = [System.IO.Path]::GetFullPath($WorkDirectory)
+$managed = -not $PSBoundParameters.ContainsKey('WorkDirectory')
+$backup = Join-Path $workRoot 'RemotePlayCino.anterior.exe'
+if ($managed -and (Test-Path -LiteralPath $workRoot)) {
+    if (((Get-Item -LiteralPath $workRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-ChildItem -LiteralPath $workRoot -Recurse -Force -Attributes ReparsePoint) -or
+        (Test-Path -LiteralPath $backup)) { throw 'Revisa enlaces o copias de recuperacion pendientes.' }
+}
 if ([string]::IsNullOrWhiteSpace($PublicationDirectory)) { $PublicationDirectory = Join-Path $workRoot 'publicacion' }
 $payloadDirectory = Join-Path $workRoot 'dependencias'
 [System.IO.Directory]::CreateDirectory($payloadDirectory) | Out-Null
@@ -35,11 +43,14 @@ $manifest = @(foreach ($name in $files) {
 })
 [System.IO.File]::WriteAllText((Join-Path $payloadDirectory 'manifest.json'), ($manifest | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
 $payload = Join-Path $workRoot ('dependencias-' + [guid]::NewGuid().ToString('N').Substring(0,8) + '.zip')
+if ($managed) { $payload = Join-Path $workRoot 'dependencias.zip' }
 # Entries must use "/" separators (Windows PowerShell's CreateFromDirectory writes "\"), which the app's manifest expects.
 $payloadStream = [System.IO.File]::Create($payload)
 $payloadArchive = New-Object System.IO.Compression.ZipArchive($payloadStream, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($payloadFile in (Get-ChildItem -LiteralPath $payloadDirectory -Recurse -File)) {
+    # Reused work folders must not add stale files or profiles to the payload.
+    foreach ($relative in ($files + @('manifest.json'))) {
+        $payloadFile = Get-Item -LiteralPath (Join-Path $payloadDirectory $relative)
         $entryName = $payloadFile.FullName.Substring($payloadDirectory.TrimEnd('\').Length).TrimStart('\').Replace('\', '/')
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($payloadArchive, $payloadFile.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
     }
@@ -61,6 +72,26 @@ $built = Join-Path $publishDirectory 'RemotePlayCino.exe'
 & (Join-Path $PSScriptRoot 'Preparar-publicacion.ps1') -ExecutablePath $built -DestinationDirectory $PublicationDirectory -ExpectedVersion $version
 $expectedHash = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
 $keep = [System.IO.Path]::GetDirectoryName($destination)
+$upgradeFrom = $null
+$replaced = $false
+if ($automatic -and !(Test-Path -LiteralPath $keep)) {
+    $installed = @(Get-PortableDistributions -DistRoot $distRoot)
+    if ($installed.Count -gt 1) { throw 'Varias entregas existentes. Indica -OutputPath para evitar mezclar perfiles.' }
+    if ($installed.Count -eq 1) {
+        $prior = $installed[0]
+        $oldExe = Join-Path $prior.Directory 'RemotePlayCino.exe'
+        if ($prior.Version -ge [version]$version -or $prior.Directory -ine [IO.Path]::GetFullPath($DependenciesDirectory) -or
+            ((Get-Item -LiteralPath $prior.Directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-ChildItem -LiteralPath $prior.Directory -Force -Recurse -Attributes ReparsePoint) -or
+            (Get-Item -LiteralPath $oldExe).VersionInfo.ProductVersion.Split('+')[0] -ne $prior.Version.ToString() -or
+            (Get-FileHash -LiteralPath $oldExe).Hash -ine (Get-Content -LiteralPath ($oldExe+'.sha256') -Raw).Trim()) {
+            throw 'No se pudo verificar la entrega anterior. Se conserva sin modificar.'
+        }
+        $upgradeFrom = $prior.Directory
+        [IO.Directory]::Move($upgradeFrom, $keep)
+    }
+}
+try {
 [System.IO.Directory]::CreateDirectory($keep) | Out-Null
 # Keep dependencies beside the EXE, including when dist itself was the dependency source.
 foreach ($name in $files) {
@@ -75,7 +106,8 @@ try {
     Copy-Item -LiteralPath $built -Destination $temporary
     if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ne $expectedHash) { throw 'La copia del EXE no coincide con la compilacion.' }
     if (Test-Path -LiteralPath $destination) {
-        [System.IO.File]::Replace($temporary, $destination, (Join-Path $workRoot 'RemotePlayCino.anterior.exe'))
+        [System.IO.File]::Replace($temporary, $destination, $backup)
+        $replaced = $true
     } else { [System.IO.File]::Move($temporary, $destination) }
 } finally {
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
@@ -83,7 +115,17 @@ try {
 $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($hash -ine $expectedHash) { throw 'La huella del EXE instalado no coincide con la compilacion.' }
 [System.IO.File]::WriteAllText($destination + '.sha256', $hash, [System.Text.UTF8Encoding]::new($false))
+} catch {
+    if ($replaced -and (Test-Path -LiteralPath $backup)) {
+        [IO.File]::Copy($backup, $destination, $true)
+        [IO.File]::WriteAllText($destination + '.sha256', (Get-FileHash -LiteralPath $destination).Hash.ToLowerInvariant())
+    }
+    if ($upgradeFrom) {
+        [IO.Directory]::Move($keep, $upgradeFrom)
+    }
+    throw
+}
 [pscustomobject]@{ Executable=$destination; Version=(Get-Item -LiteralPath $destination).VersionInfo.ProductVersion; SHA256=$hash; Bytes=(Get-Item -LiteralPath $destination).Length; Payload=$payload } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $workRoot 'portable-compilado.json') -Encoding utf8
-# Existing profiles, older deliveries and build diagnostics are never cleaned here.
+if ($managed -and $replaced -and (Test-Path -LiteralPath $backup)) { Remove-Item -LiteralPath $backup -Force }
 Write-Output ('Portable listo: ' + $destination)

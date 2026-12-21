@@ -32,7 +32,7 @@ internal sealed partial class RemotePlayForm
         var modes = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
         modes.Controls.Add(guestCount);
         // Each guest's controller is a virtual Xbox pad: XInput for players 1-4, NextSync reads 5-8 from the xusb driver.
-        modes.Controls.Add(new Label { Text = "Mandos de invitados: Xbox virtual", AutoSize = true, ForeColor = Muted, Padding = new Padding(12,6,0,0) });
+        modes.Controls.Add(new Label { Text = "Mandos de invitados: Xbox virtual", AutoSize = true, ForeColor = Muted, Padding = new Padding(12, 0, 0, 0) });
         panel.Controls.Add(modes, 0, 1);
         Smooth(guestList);
         guestList.Controls.Add(emptyGuests);

@@ -177,18 +177,7 @@ internal static class AudioFeed
             int frames = e.BytesRecorded / source.BlockAlign;
             if (frames == 0)
                 return;
-            var pcm = new byte[frames * channels * 2];
-            int offset = 0;
-            for (int frame = 0; frame < frames; frame++)
-                for (int channel = 0; channel < channels; channel++)
-                {
-                    int at = frame * source.BlockAlign + channel * (floating ? 4 : 2);
-                    short sample = floating
-                        ? (short)(Math.Clamp(BitConverter.ToSingle(e.Buffer, at), -1f, 1f) * 32767f)
-                        : BitConverter.ToInt16(e.Buffer, at);
-                    BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(offset), sample);
-                    offset += 2;
-                }
+            byte[] pcm = Pcm16Conversion.Convert(e.Buffer.AsSpan(0, e.BytesRecorded), source.Channels, source.BlockAlign, floating);
             queue.Writer.TryWrite(pcm);
         };
         capture.StartRecording();
@@ -343,7 +332,7 @@ internal static class InputFeed
                     {
                         Key => GuestDevices.Keyboard, Move or Button or Wheel => GuestDevices.Mouse, _ => GuestDevices.None
                     };
-                    if (packet[0] == ReleaseAll || (guest.Permissions & device) != GuestDevices.None)
+                    if (packet[0] == ReleaseAll || (!guest.InputPaused && (guest.Permissions & device) != GuestDevices.None))
                     {
                         lock (InputGate)
                         {

@@ -125,6 +125,7 @@ internal static class RemoteSession
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
         using var slots = new SemaphoreSlim(GuestSession.Limit, GuestSession.Limit);
         var sharedVideo = new SharedVideoHub();
+        var sharedAudio = new SharedAudioHub();
         var resumption = new GuestResumption();
         LocalVideoLimit? localLimit = options.LimitLocal1440 || options.Live is not null ? new LocalVideoLimit() : null;
         var sessions = new List<Task>();
@@ -165,7 +166,7 @@ internal static class RemoteSession
                         client.RemoteEndPoint is IPEndPoint peer && IsLocalPeer(peer.Address, address) ? localLimit : null;
                     await ServeClientAsync(client, code, id, slots, padStatus, videoStatus, options, extrasStatus, guests,
                         session, sharedVideo, guestLimit, resumption,
-                        client.RemoteEndPoint is IPEndPoint origin && IsLocalPeer(origin.Address, address) ? null : approve);
+                        client.RemoteEndPoint is IPEndPoint origin && IsLocalPeer(origin.Address, address) ? null : approve, sharedAudio);
                 }
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { /* Host shutdown. */ }
@@ -189,9 +190,10 @@ internal static class RemoteSession
         Action<string> padStatus, Action<string> videoStatus, HostOptions options, Action<string> extras,
         Action<GuestSession, bool>? guests, CancellationTokenSource session, SharedVideoHub sharedVideo, LocalVideoLimit? localLimit,
         GuestResumption resumption,
-        Func<string, string, CancellationToken, Task<bool>>? approve = null)
+        Func<string, string, CancellationToken, Task<bool>>? approve = null, SharedAudioHub? sharedAudio = null)
     {
         CancellationToken stop = session.Token;
+        sharedAudio ??= new SharedAudioHub();
         using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stop);
         handshake.CancelAfter(TimeSpan.FromSeconds(5));
         await using var input = await client.AcceptInboundStreamAsync(handshake.Token);
@@ -294,8 +296,8 @@ internal static class RemoteSession
                 {
                     await using (audio)
                         await RunSideAsync(() => options.Live is { } liveAudio
-                            ? LiveAudioFeed.SendAsync(audio, liveAudio, text => features.Set("audio", text), side.Token)
-                            : AudioFeed.SendAsync(audio, options.Audio,
+                            ? LiveAudioFeed.SendAsync(audio, liveAudio, text => features.Set("audio", text), side.Token, sharedAudio)
+                            : sharedAudio.SendAsync(audio, options.Audio,
                                 text => features.Set("audio", text), side.Token, options.AudioDevice, options.AudioMode, options.AudioApplication),
                             text => features.Set("audio", text), side.Token);
                 }, CancellationToken.None)); // The delegate owns and disposes the stream even on cancellation.
@@ -785,7 +787,7 @@ internal static class RemoteSession
         Func<GuestPerformance?>? performance, bool motion = false, Func<MotionSample?>? pollMotion = null,
         Func<PadIdentity?>? pollIdentity = null)
     {
-        using var timer = new InputPollTimer(managed);
+        using var timer = new InputPollTimer(managed, lowLatency);
         var packet = new byte[PadWire.ClientPacketSize(lowLatency, motion)];
         int counter = 0;
         GuestPerformance? lastReported = null;
@@ -802,7 +804,7 @@ internal static class RemoteSession
                     lastReported = sample;
                 }
                 BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(PadState.PacketSize), stamp);
-                counter = (counter + 1) % PingInterval;
+                counter = (counter + 1) % (managed ? PingInterval * 2 : PingInterval);
             }
             if (motion)
                 PadWire.WriteMotionBlock(packet.AsSpan(PadState.PacketSize + sizeof(long)), pollMotion?.Invoke(), pollIdentity?.Invoke());
@@ -864,12 +866,18 @@ internal static class RemoteSession
         VirtualPad? output = null;
         PadState? previous = null;
         bool driverFailed = false;
+        long retryAt = 0;
         var silence = Stopwatch.StartNew();
+        var guard = new PadSilenceGuard();
+        guard.Report(Stopwatch.GetTimestamp());
+        int publishedSlot = -1;
+        bool publishedBus = false;
         long received = 0;
         lock (guest.Gate)
         {
             guest.Revoked += Revoke;
         }
+        Task watchdog = WatchSilenceAsync(relayStop.Token);
         try
         {
             while (true)
@@ -893,16 +901,28 @@ internal static class RemoteSession
                 lock (guest.Gate)
                 {
                     PadState? allowed = guest.Permissions.HasFlag(GuestDevices.Pad) ? state : null;
+                    guard.Report(Stopwatch.GetTimestamp());
+                    guest.ResumeInput();
                     UpdatePad(allowed);
-                    if (movement is { } reading && output is not null && output.Slot is >= 0 and var slot)
-                        bridge.Send(slot, reading);
-                    if (identity is { } kind && output is not null && output.Slot is >= 0 and var identitySlot &&
+                    if (lastIdentity != identity && lastIdentity.HasValue)
+                        ResetBridge();
+                    if (movement is { } reading && output is not null)
+                    {
+                        bridge.Send(output.BusRoute, reading);
+                        publishedBus = output.BusRoute >= 0;
+                        publishedSlot = output.Slot;
+                        bridge.Send(publishedSlot, reading);
+                    }
+                    if (identity is { } kind && output is not null &&
                         (lastIdentity != kind || identityAge.ElapsedMilliseconds >= 1000))
                     {
-                        bridge.SendIdentity(identitySlot, kind);
+                        bridge.SendIdentity(output.BusRoute, kind);
+                        publishedBus = output.BusRoute >= 0;
+                        publishedSlot = output.Slot;
+                        bridge.SendIdentity(publishedSlot, kind);
                         identityAge.Restart();
                     }
-                    lastIdentity = identity;
+                    lastIdentity = output is null ? null : identity;
                     if (echo && ping is not null)
                     {
                         GuestDevices active = output is not null ? GuestDevices.Pad : GuestDevices.None;
@@ -933,7 +953,37 @@ internal static class RemoteSession
                 ReleasePad();
             }
             await relayStop.CancelAsync();
+            await watchdog.ConfigureAwait(false);
             await relayTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        async Task WatchSilenceAsync(CancellationToken token)
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(25));
+            try
+            {
+                while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+                {
+                    lock (guest.Gate)
+                    {
+                        if (!guard.Expired(Stopwatch.GetTimestamp()))
+                            continue;
+                        guest.PauseInput();
+                        if (output is null) continue;
+                        // Keep the device assigned and force the next held input to be submitted.
+                        previous = default(PadState);
+                        ResetBridge();
+                        relay?.Set(0, 0);
+                        try { output.Update(default); }
+                        catch (Exception ex)
+                        {
+                            Trace.Note($"No se pudo neutralizar el mando: {ex.Message}");
+                            ReleasePad();
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         }
 
         void Revoke(GuestDevices revoked)
@@ -951,8 +1001,18 @@ internal static class RemoteSession
             ReleasePad();
         }
 
+        void ResetBridge()
+        {
+            if (publishedBus && output is not null) bridge.Reset(output.BusRoute);
+            if (publishedSlot >= 0) bridge.Reset(publishedSlot);
+            publishedSlot = -1;
+            publishedBus = false;
+            lastIdentity = null;
+        }
+
         void ReleasePad()
         {
+            ResetBridge();
             VirtualPad? detached = output;
             output = null;
             relay?.Set(0, 0);
@@ -962,8 +1022,10 @@ internal static class RemoteSession
 
         void UpdatePad(PadState? state)
         {
-            if (state == previous)
+            bool retry = driverFailed && state.HasValue && Stopwatch.GetTimestamp() >= retryAt;
+            if (state == previous && !retry)
                 return;
+            if (retry) driverFailed = false;
             if (state != previous) idle.Touch();
             previous = state;
             if (state is null)
@@ -988,6 +1050,7 @@ internal static class RemoteSession
                 catch (Exception ex)
                 {
                     driverFailed = true;
+                    retryAt = Stopwatch.GetTimestamp() + 2 * Stopwatch.Frequency;
                     status($"Error de ViGEmBus. {ex.Message}");
                     ReleasePad();
                 }

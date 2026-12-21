@@ -9,5 +9,5 @@ if (-not $IgnoreRequestFile) {
     # Request text is a label only. It is never interpolated into commands or output paths.
     Move-Item -LiteralPath $request -Destination (Join-Path $work 'solicitud.txt')
 }
-& (Join-Path $PSScriptRoot 'Compilar-portable.ps1') -WorkDirectory $work
+& (Join-Path $PSScriptRoot 'Compilar-portable.ps1')
 if (-not $?) { throw 'Fallo la compilacion portable.' }

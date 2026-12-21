@@ -11,9 +11,9 @@ internal sealed class InputPollTimer : IDisposable
     private readonly RegisteredWaitHandle? registration;
     private readonly Channel<bool>? ticks;
 
-    internal InputPollTimer(bool precise)
+    internal InputPollTimer(bool precise, bool lowLatency = false)
     {
-        int period = precise ? 8 : 16;
+        int period = precise ? (lowLatency ? 4 : 8) : 16;
         if (precise)
         {
             const uint highResolution = 2;

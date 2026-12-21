@@ -13,13 +13,40 @@ using Microsoft.Win32.SafeHandles;
 
 namespace RemotePlay;
 
-internal static class QuicRecoveryProbe
+internal static partial class QuicRecoveryProbe
 {
     private const long Replacement = 0x53525031;
     private static readonly MethodInfo Pump = typeof(VideoFeed).GetMethod("CopyToDecoderAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
 
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["--eight-soak", var port, var duration])
+            return await EightSoak(int.Parse(port), int.Parse(duration));
+        if (args is ["--input-recovery"])
+        {
+            await InputRecoveryAsync();
+            return 0;
+        }
+        if (args is ["--audio-optimization", string audioOutput])
+        {
+            try { await AudioOptimizationProbe.RunAsync(audioOutput); return 0; }
+            catch (Exception ex) { Console.WriteLine("FAIL audio optimization: " + ex); return 1; }
+        }
+        if (args.Length >= 2 && args[0] == "--frame-age")
+        {
+            try
+            {
+                await FrameAgeProbe.RunAsync(args[1], args.Length > 2 ? int.Parse(args[2]) : 120,
+                    args.Length > 3 ? int.Parse(args[3]) : 20, args.Length > 4 ? int.Parse(args[4]) : 1);
+                return 0;
+            }
+            catch (Exception ex) { Console.WriteLine("FAIL frame-age: " + ex); return 1; }
+        }
+        if (args is ["--baseline", string output])
+        {
+            try { await PerformanceBaseline.RunAsync(output); return 0; }
+            catch (Exception ex) { Console.WriteLine("FAIL baseline: " + ex); return 1; }
+        }
         if (args is ["--compare-capture"])
         {
             try { await CaptureComparisonAsync(); return 0; }
@@ -617,6 +644,59 @@ internal static class QuicRecoveryProbe
 
     private static IEnumerable<Control> Descendants(Control control) =>
         control.Controls.Cast<Control>().SelectMany(child => new[] { child }.Concat(Descendants(child)));
+
+    private static async Task InputRecoveryAsync()
+    {
+        // Real loopback QUIC, with no screen capture, hardware or injected input.
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var pauses = new ConcurrentBag<double>();
+        await Task.WhenAll(Enumerable.Range(0,8).Select(RunGuestAsync));
+        var sorted = pauses.Order().ToArray();
+        Require(sorted.Length == 104, "Faltan conexiones recuperadas.");
+        Console.WriteLine($"PASS {sorted.Length} QUIC sessions, 8 guests, pause ms: median={sorted[52]:F1}, p95={sorted[98]:F1}, max={sorted[^1]:F1}");
+
+        async Task RunGuestAsync(int id)
+        {
+            for (int round=0; round<13; ++round)
+            {
+                await using var pair = await Pair.CreateAsync("remote-play/9");
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
+                stop.CancelAfter(TimeSpan.FromSeconds(8));
+                var guest = new GuestSession($"P{id}", "local", GuestDevices.Keyboard, true, true, stop);
+                var paused = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+                guest.Revoked += mask => { if (mask.HasFlag(GuestDevices.Keyboard)) paused.TrySetResult(Stopwatch.GetTimestamp()); };
+                await using var tx = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, stop.Token);
+                var packet = new byte[PadWire.ClientPacketSize(true,true)];
+                var echo = new byte[PadWire.HostReplySize(true)];
+                BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(PadState.PacketSize), 1);
+                await tx.WriteAsync(packet,stop.Token);
+                await using var rx = await pair.Server.AcceptInboundStreamAsync(stop.Token);
+                Task host = RemoteSession.ReceivePadAsync(rx, _ => {}, stop.Token, new IdleTracker(0), true,true,guest,true);
+                try
+                {
+                    await tx.ReadExactlyAsync(echo, stop.Token);
+                    Require(PadWire.ReadReply(echo).Stamp == 1, "Falta el primer eco.");
+                    long start = Stopwatch.GetTimestamp();
+                    // A partial frame must not extend the deadline or disconnect the stream.
+                    BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(PadState.PacketSize), 2);
+                    await tx.WriteAsync(packet.AsMemory(0,5), stop.Token);
+                    long at = await paused.Task.WaitAsync(stop.Token);
+                    double ms = Stopwatch.GetElapsedTime(start, at).TotalMilliseconds;
+                    Require(ms is > 0 and < 1000 && !host.IsCompleted, "Pausa sin recuperar.");
+                    await tx.WriteAsync(packet.AsMemory(5), stop.Token);
+                    await tx.ReadExactlyAsync(echo, stop.Token);
+                    Require(PadWire.ReadReply(echo).Stamp == 2 && !guest.InputPaused, "No se reanudo el canal original.");
+                    pauses.Add(ms);
+                }
+                finally
+                {
+                    await stop.CancelAsync();
+                    await host.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    Require(host.IsCompleted, "Quedo un canal abierto.");
+                }
+            }
+        }
+    }
 
     private static async Task GuestPerformanceAsync()
     {

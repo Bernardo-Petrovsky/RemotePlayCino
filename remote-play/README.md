@@ -1,10 +1,10 @@
-# RemotePlayCino 0.15.0 para Windows x64
+# RemotePlayCino 0.16.1 para Windows x64
 
 Aplicación portable de pantalla, audio y mandos mediante QUIC. El anfitrión controla la admisión y los permisos individuales de mando, teclado y mouse. El vídeo se codifica con FFmpeg; el audio usa PCM estéreo de 48 kHz. La reconexión puede recuperar una autorización temporal mientras el anfitrión siga activo; expulsar al invitado revoca su autorización.
 
-El cliente admite mandos Xbox, PlayStation y Nintendo mediante SDL/XInput, Switch 2 Pro por USB, Joy-Con individuales y parejas L + R. La identidad y los sensores disponibles viajan por QUIC; NextSync recibe identidad y movimiento por UDP local (48125) para las ranuras XInput 0–3. La disponibilidad real de sensores y vibración depende del dispositivo, su conexión y el programa que lo gestione.
+El cliente admite mandos Xbox, PlayStation y Nintendo mediante SDL/XInput, Switch 2 Pro por USB, Joy-Con individuales y parejas L + R. La identidad y los sensores disponibles viajan por QUIC; NextSync recibe identidad y movimiento por UDP local (48125) por dispositivo ViGEm y por las ranuras XInput 0–3. La disponibilidad real de sensores y vibración depende del dispositivo, su conexión y el programa que lo gestione.
 
-El anfitrión crea únicamente Xbox 360 virtuales mediante ViGEmBus. Hay ocho plazas; XInput expone cuatro. NextSync local puede leer los Xbox adicionales por xusb. Los modos DS4 virtual y NextSync directo fueron retirados; no existe selector de salida por invitado. Consulta [ocho mandos y limitaciones](../docs/ocho-mandos-0.15.0.md) y [parejas de Joy-Con](../docs/joycon-pareja-0.14.5.md).
+El anfitrión crea únicamente Xbox 360 virtuales mediante ViGEmBus. Hay ocho plazas; XInput expone cuatro. NextSync local puede leer los Xbox adicionales por xusb. Los modos DS4 virtual y NextSync directo fueron retirados; no existe selector de salida por invitado. Consulta [ocho mandos y limitaciones](../docs/release-0.16.1.md) y [parejas de Joy-Con](../docs/joycon-pareja-0.14.5.md).
 
 Parsec puede coexistir. No se filtran entradas duplicadas entre aplicaciones; usa una sola ruta por jugador.
 
@@ -31,7 +31,7 @@ powershell -NoProfile -File tests/Test-PortableBuildPaths.ps1
 powershell -NoProfile -File tests/Test-PortableBuildFailure.ps1
 ```
 
-El compilador reutiliza carpetas como `RemotePlayCino V 0.15.0` o `RemotePlayCino-V0.15.0`, comprueba las siete dependencias y licencias, valida la versión antes del reemplazo y conserva una copia anterior en su directorio de trabajo. No limpia otras entregas ni toca `Datos`. Una instalación existente se mantiene en su misma carpeta; al cambiar de versión, traslada el perfil que quieras conservar al nuevo destino.
+El compilador automático verifica la versión y la huella de la entrega anterior antes de trasladar la carpeta completa con Datos. Si encuentra varias entregas, pide un destino explícito. Tras validar el reemplazo elimina la copia temporal del ejecutable anterior.
 
 Las dependencias SDL deben existir en `build/native/sdl3-3.4.20/`. `-DependenciesDirectory` permite indicar la carpeta con msquic, SDL y FFmpeg. La publicación limpia contiene solo `RemotePlayCino.exe` y `RemotePlayCino.exe.sha256`; el ZIP interno del payload no es una entrega pública. Antes de una Release revisa los archivos, las licencias y las notas; no publiques perfiles ni registros personales.
 

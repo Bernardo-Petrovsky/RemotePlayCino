@@ -80,6 +80,16 @@ internal sealed class GuestSession(string name, string endpoint, GuestDevices de
         ? Permissions & GuestDevices.Keyboard : Permissions & GuestDevices.Desktop;
     internal bool CanManageDesktop { get; } = requestedInput && (managed || (defaults & GuestDevices.Desktop) != GuestDevices.None);
     internal bool InputConnected { get; set; }
+    internal bool InputPaused { get; private set; }
+    // Caller holds Gate. Release only this guest's held keys, leaving grants intact.
+    internal void PauseInput()
+    {
+        if (InputPaused) return;
+        InputPaused = true;
+        Revoked?.Invoke(GuestDevices.Desktop);
+    }
+
+    internal void ResumeInput() => InputPaused = false;
     internal GuestDevices Permissions { get; private set; } = defaults;
     internal Action<GuestDevices>? Revoked { get; set; }
     internal bool Closing { get; private set; }

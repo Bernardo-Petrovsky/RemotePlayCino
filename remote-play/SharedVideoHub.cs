@@ -137,15 +137,29 @@ internal sealed class SharedVideoHub
             feeds.Remove(profile);
     }
 
-    internal readonly record struct Packet(byte[] Data, bool HasFrame);
+    internal readonly record struct Packet(byte[] Data, bool HasFrame, bool StartsStream = false);
 
     internal sealed class Subscriber
     {
         // A decoder may take several hundred milliseconds to start. A full queue resumes at a keyframe.
         internal Channel<Packet> Packets { get; } = Channel.CreateBounded<Packet>(new BoundedChannelOptions(64)
-            { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
+            { SingleReader = false, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
         internal bool Started;
         internal bool WaitingForKeyframe = true;
+
+        // Only skip a backlog at an independently decodable frame. If the reader
+        // hasn't taken the FLV header yet, the replacement must include it.
+        internal void CatchUp(int fps)
+        {
+            if (Packets.Reader.Count < Math.Max(3, fps / 10) && !WaitingForKeyframe)
+                return;
+            while (Packets.Reader.TryRead(out var old))
+            {
+                if (old.StartsStream) Started = false;
+                if (old.HasFrame) PerformanceMetrics.SendDrop();
+            }
+            WaitingForKeyframe = true;
+        }
     }
 
     private static string Describe(Profile profile) =>
@@ -244,12 +258,13 @@ internal sealed class SharedVideoHub
                 byte[]? resume = null;
                 foreach (Subscriber subscriber in Subscribers)
                 {
+                    if (keyframe && !configuration) subscriber.CatchUp(profile.Fps);
                     if (subscriber.WaitingForKeyframe)
                     {
                         if (!keyframe || configuration)
                             continue;
                         byte[] start = subscriber.Started ? resume ??= [.. config, .. tag] : initial ??= [.. header, .. config, .. tag];
-                        if (subscriber.Packets.Writer.TryWrite(new Packet(start, true)))
+                        if (subscriber.Packets.Writer.TryWrite(new Packet(start, true, !subscriber.Started)))
                         {
                             subscriber.Started = true;
                             subscriber.WaitingForKeyframe = false;

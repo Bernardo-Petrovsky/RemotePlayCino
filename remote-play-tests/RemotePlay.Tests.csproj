@@ -15,5 +15,10 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\remote-play\RemotePlay.csproj" />
+    <Compile Include="../tests/RemotePlayCino.QuicRecovery/FrameAgeMarker.cs" Link="FrameAgeMarker.cs" />
+    <Compile Include="../tests/RemotePlayCino.QuicRecovery/FrameAgeRecorder.cs" Link="FrameAgeRecorder.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../tests/RemotePlayCino.QuicRecovery/FakeFlvSource.cs" Link="FakeFlvSource.cs" />
   </ItemGroup>
 </Project>

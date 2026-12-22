@@ -12,3 +12,7 @@ Actualizar Windows no corrige una copia ya descargada, porque el EXE incluye su 
 ## Actualizar
 
 Cierra la transmisión, usa la actualización de la aplicación o sustituye RemotePlayCino.exe, y conserva tu carpeta Datos. RemotePlayCino.exe.sha256 sirve para comprobar la descarga; el ejecutable no tiene firma Authenticode.
+
+## Pruebas
+
+En el Windows de GitHub pasaron las 99 pruebas unitarias, las de recuperación de vídeo y QUIC, y 104 sesiones QUIC locales con ocho invitados simulados. Sigue pendiente comprobar esta versión con un invitado real, con imagen, sonido y mando físico.

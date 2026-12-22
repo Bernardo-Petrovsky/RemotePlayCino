@@ -1,0 +1,55 @@
+name: Release draft
+
+# Prepara un BORRADOR con el EXE exacto que ya compiló y probó «Windows portable build» en main.
+# No compila de nuevo ni publica: una persona revisa el borrador y lo publica.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful "Windows portable build" run on main
+        required: true
+      version:
+        description: Version without v, for example 0.16.2
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify the tested build and create the draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid input.'; exit 1; }
+          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          jq -e --arg repo "$GH_REPO" '.conclusion == "success" and .head_branch == "main" and .event == "push"
+            and .path == ".github/workflows/windows-build.yml" and .head_repository.full_name == $repo' <<<"$run" >/dev/null \
+            || { echo 'The run is not a successful main build.'; exit 1; }
+          sha=$(jq -r .head_sha <<<"$run")
+          gh api "repos/$GH_REPO/contents/remote-play/RemotePlay.csproj?ref=$sha" -H 'Accept: application/vnd.github.raw' > source.csproj
+          grep -qF "<Version>$VERSION</Version>" source.csproj || { echo 'The version does not match the sources.'; exit 1; }
+          if gh release view "v$VERSION" >/dev/null 2>&1; then echo 'That release already exists.'; exit 1; fi
+          gh run download "$RUN_ID" --name RemotePlayCino-unsigned --dir publication
+          [ "$(ls -A publication | sort | tr '\n' ' ')" = 'RemotePlayCino.exe RemotePlayCino.exe.sha256 ' ] || { echo 'Unexpected files.'; exit 1; }
+          expected=$(tr -d '\r' < publication/RemotePlayCino.exe.sha256 | awk 'NR==1{print tolower($1)}')
+          actual=$(sha256sum publication/RemotePlayCino.exe | cut -d' ' -f1)
+          [ "$expected" = "$actual" ] || { echo 'SHA-256 mismatch.'; exit 1; }
+          gh release create "v$VERSION" publication/RemotePlayCino.exe publication/RemotePlayCino.exe.sha256 \
+            --draft --target "$sha" --title "RemotePlayCino $VERSION" --notes-file "docs/release-$VERSION.md"
+          echo "Draft v$VERSION from $sha: $actual"

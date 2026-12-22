@@ -4,7 +4,7 @@ The root MIT license covers RemotePlayCino's own source and resources. It does n
 
 | Component | Version used by this source | License / source |
 | --- | --- | --- |
-| .NET Windows Desktop runtime | 10.0.2, self-contained win-x64 | [dotnet/runtime](https://github.com/dotnet/runtime/tree/v10.0.2), [dotnet/winforms](https://github.com/dotnet/winforms/tree/v10.0.2); MIT and upstream third-party notices |
+| .NET Windows Desktop runtime | 10.0.16, self-contained win-x64 | [dotnet/runtime](https://github.com/dotnet/runtime/tree/v10.0.16), [dotnet/winforms](https://github.com/dotnet/winforms/tree/v10.0.16); MIT and upstream third-party notices |
 | MsQuic | supplied by the pinned .NET runtime | [microsoft/msquic](https://github.com/microsoft/msquic), MIT and upstream notices |
 | SDL3 | 3.4.20 Windows x64 | [libsdl-org/SDL](https://github.com/libsdl-org/SDL/tree/release-3.4.20), zlib; bundled `SDL3-LICENSE.txt` |
 | NAudio and its component packages | 2.2.1 | [naudio/NAudio](https://github.com/naudio/NAudio), [MIT notice](LICENSES/NAudio-MIT.txt) |

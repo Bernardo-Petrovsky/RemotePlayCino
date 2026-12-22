@@ -14,9 +14,9 @@
       },
       "Microsoft.NET.ILLink.Tasks": {
         "type": "Direct",
-        "requested": "[10.0.2, )",
-        "resolved": "10.0.2",
-        "contentHash": "sXdDtMf2qcnbygw9OdE535c2lxSxrZP8gO4UhDJ0xiJbl1wIqXS1OTcTDFTIJPOFd6Mhcm8gPEthqWGUxBsTqw=="
+        "requested": "[10.0.16, )",
+        "resolved": "10.0.16",
+        "contentHash": "a/UPROPeepgi+c+CnbVEpFbUuX3/XNHHKFKOLt+OKe6C8nSuG96irFxi0ZozXYuV9U7Gx7a0Tr0AdOrKKxh7BQ=="
       },
       "NAudio": {
         "type": "Direct",

@@ -7,10 +7,10 @@ $publication = Join-Path $work 'publication'
 Push-Location $root
 try {
     & (Join-Path $PSScriptRoot 'Get-CIDependencies.ps1') -RepositoryRoot $root
-    & dotnet restore $project -r win-x64 --locked-mode '-p:RuntimeFrameworkVersion=10.0.2' '-p:PublishSingleFile=true'
+    & dotnet restore $project -r win-x64 --locked-mode '-p:RuntimeFrameworkVersion=10.0.16' '-p:PublishSingleFile=true'
     if ($LASTEXITCODE -ne 0) { throw 'Locked NuGet restore failed.' }
     & dotnet publish $project -c Release -r win-x64 --self-contained true --no-restore `
-        '-p:RuntimeFrameworkVersion=10.0.2' "-p:PathMap=$root=C:\build" -o (Join-Path $work 'bootstrap')
+        '-p:RuntimeFrameworkVersion=10.0.16' "-p:PathMap=$root=C:\build" -o (Join-Path $work 'bootstrap')
     if ($LASTEXITCODE -ne 0) { throw 'Native bootstrap build failed.' }
     Copy-Item -LiteralPath (Join-Path $work 'bootstrap/msquic.dll') -Destination (Join-Path $work 'dependencies/msquic.dll')
     & (Join-Path $root 'remote-play/Compilar-portable.ps1') -ProjectPath $project `

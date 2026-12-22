@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
-    <RuntimeFrameworkVersion>10.0.2</RuntimeFrameworkVersion>
+    <RuntimeFrameworkVersion>10.0.16</RuntimeFrameworkVersion>
     <StartupObject>RemotePlay.QuicRecoveryProbe</StartupObject>
     <ProductionSourcesRoot Condition="'$(ProductionSourcesRoot)' == ''">$(MSBuildThisFileDirectory)../../remote-play</ProductionSourcesRoot>
   </PropertyGroup>

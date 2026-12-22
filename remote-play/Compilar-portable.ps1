@@ -32,10 +32,20 @@ if ($managed -and (Test-Path -LiteralPath $workRoot)) {
 }
 if ([string]::IsNullOrWhiteSpace($PublicationDirectory)) { $PublicationDirectory = Join-Path $workRoot 'publicacion' }
 $payloadDirectory = Join-Path $workRoot 'dependencias'
+# Security patches arrive with the runtime: update this version, QuicRecovery.csproj and packages.portable.lock.json together.
+$runtimeVersion = '10.0.16'
+$publishProperties = @("-p:RuntimeFrameworkVersion=$runtimeVersion", '-p:SelfContained=true', '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true')
+& dotnet restore $ProjectPath -r win-x64 $publishProperties
+if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar el EXE portatil: fallo la restauracion de paquetes.' }
+$packageRoot = [string](& dotnet msbuild $ProjectPath -nologo -getProperty:NuGetPackageRoot)
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($packageRoot)) { throw 'No se pudo localizar la carpeta de paquetes NuGet.' }
+# msquic.dll must match the runtime being published, never the copy left by an earlier delivery.
+$runtimeQuic = Join-Path $packageRoot.Trim() "microsoft.netcore.app.runtime.win-x64/$runtimeVersion/runtimes/win-x64/native/msquic.dll"
+if (-not (Test-Path -LiteralPath $runtimeQuic -PathType Leaf)) { throw "Falta msquic.dll en el runtime $runtimeVersion." }
 [System.IO.Directory]::CreateDirectory($payloadDirectory) | Out-Null
 $files = @(Get-PortableDependencyFiles)
 $manifest = @(foreach ($name in $files) {
-    $source = Join-Path $DependenciesDirectory $name
+    $source = if ($name -eq 'msquic.dll') { $runtimeQuic } else { Join-Path $DependenciesDirectory $name }
     $target = Join-Path $payloadDirectory $name
     [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
     Copy-Item -LiteralPath $source -Destination $target
@@ -60,7 +70,7 @@ try {
 }
 $publishDirectory = Join-Path $workRoot 'publicado'
 $workspaceRoot = Split-Path $PSScriptRoot -Parent
-& dotnet publish $ProjectPath -c Release -r win-x64 --self-contained true '-p:RuntimeFrameworkVersion=10.0.2' '-p:PublishSingleFile=true' '-p:EnableCompressionInSingleFile=true' "-p:PortablePayloadPath=$payload" "-p:PathMap=$workspaceRoot=C:\build" -o $publishDirectory
+& dotnet publish $ProjectPath -c Release -r win-x64 --self-contained true $publishProperties "-p:PortablePayloadPath=$payload" "-p:PathMap=$workspaceRoot=C:\build" -o $publishDirectory
 if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar el EXE portatil.' }
 foreach ($name in @('msquic.dll','SDL3.dll')) {
     if ((Get-FileHash -LiteralPath (Join-Path $publishDirectory $name) -Algorithm SHA256).Hash -ne
@@ -96,9 +106,9 @@ try {
 # Keep dependencies beside the EXE, including when dist itself was the dependency source.
 foreach ($name in $files) {
     $copyTarget = Join-Path $keep $name
-    if (-not (Test-Path -LiteralPath $copyTarget)) {
+    if ($name -eq 'msquic.dll' -or -not (Test-Path -LiteralPath $copyTarget)) {
         [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($copyTarget)) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $payloadDirectory $name) -Destination $copyTarget
+        Copy-Item -LiteralPath (Join-Path $payloadDirectory $name) -Destination $copyTarget -Force
     }
 }
 $temporary = $destination + '.' + [guid]::NewGuid().ToString('N') + '.tmp'

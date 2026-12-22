@@ -1,4 +1,4 @@
-# RemotePlayCino 0.16.1 para Windows x64
+# RemotePlayCino 0.16.2 para Windows x64
 
 Aplicación portable de pantalla, audio y mandos mediante QUIC. El anfitrión controla la admisión y los permisos individuales de mando, teclado y mouse. El vídeo se codifica con FFmpeg; el audio usa PCM estéreo de 48 kHz. La reconexión puede recuperar una autorización temporal mientras el anfitrión siga activo; expulsar al invitado revoca su autorización.
 
@@ -33,6 +33,6 @@ powershell -NoProfile -File tests/Test-PortableBuildFailure.ps1
 
 El compilador automático verifica la versión y la huella de la entrega anterior antes de trasladar la carpeta completa con Datos. Si encuentra varias entregas, pide un destino explícito. Tras validar el reemplazo elimina la copia temporal del ejecutable anterior.
 
-Las dependencias SDL deben existir en `build/native/sdl3-3.4.20/`. `-DependenciesDirectory` permite indicar la carpeta con msquic, SDL y FFmpeg. La publicación limpia contiene solo `RemotePlayCino.exe` y `RemotePlayCino.exe.sha256`; el ZIP interno del payload no es una entrega pública. Antes de una Release revisa los archivos, las licencias y las notas; no publiques perfiles ni registros personales.
+Las dependencias SDL deben existir en `build/native/sdl3-3.4.20/`. `-DependenciesDirectory` permite indicar la carpeta con msquic, SDL y FFmpeg; la `msquic.dll` publicada procede siempre del runtime de .NET fijado en el script. La publicación limpia contiene solo `RemotePlayCino.exe` y `RemotePlayCino.exe.sha256`; el ZIP interno del payload no es una entrega pública. Antes de una Release revisa los archivos, las licencias y las notas; no publiques perfiles ni registros personales.
 
-La copia local auditada usa SDL 3.4.20, MsQuic 2.4.16 y FFmpeg git `01ca75d350` del 19 de noviembre de 2026. El flujo CI de GitHub fija FFmpeg 9.0.2 y el SDK 10.0.100; una compilación de CI puede contener dependencias distintas y tener otro SHA-256. Las versiones y huellas reales deben comprobarse en cada entrega.
+La copia local auditada usa SDL 3.4.20, MsQuic 2.5.12 (incluido en .NET 10.0.16) y FFmpeg git `01ca75d350` del 19 de noviembre de 2026. El flujo CI de GitHub fija FFmpeg 9.0.2 y el SDK 10.0.405; una compilación de CI puede contener dependencias distintas y tener otro SHA-256. Las versiones y huellas reales deben comprobarse en cada entrega.

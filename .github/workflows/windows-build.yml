@@ -43,8 +43,7 @@ jobs:
         run: |
           ./tests/Test-PortableBuildPaths.ps1
           ./tests/Test-PortableBuildFailure.ps1
-          dotnet test remote-play-tests/RemotePlay.Tests.csproj -c Release
-          if ($LASTEXITCODE -ne 0) { throw 'Controller unit tests failed.' }
+          ./tools/Probar.ps1
           dotnet run --project tests/RemotePlayCino.VideoDiagnostics/VideoDiagnostics.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Video diagnostic tests failed.' }
           dotnet run --project tests/RemotePlayCino.QuicRecovery/QuicRecovery.csproj -c Release "-p:DependenciesDirectory=$PWD/build/ci/dependencies"

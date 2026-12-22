@@ -5,7 +5,10 @@ namespace RemotePlay;
 
 internal sealed partial class RemotePlayForm
 {
-    private sealed record GuestCard(Control Root, Label Duration, Label Performance, Label Profile);
+    private sealed record GuestCard(Control Root, Label Duration, Label Performance, Label Profile)
+    {
+        internal VideoQuality? LastProfile { get; set; }
+    }
     private readonly Dictionary<GuestSession, GuestCard> guestCards = [];
     private readonly FlowLayoutPanel guestList = new()
     {
@@ -95,7 +98,10 @@ internal sealed partial class RemotePlayForm
     private void RefreshGuestPerformance()
     {
         foreach ((GuestSession guest, GuestCard card) in guestCards)
+        {
+            guest.Upload.Sample(fpsInterval.Elapsed);
             UpdateGuestPerformance(guest, card, guest.TakeSentFps(fpsInterval.Elapsed));
+        }
     }
 
     private static void UpdateGuestPerformance(GuestSession guest, GuestCard card, double? sentFps = null)
@@ -116,7 +122,14 @@ internal sealed partial class RemotePlayForm
         {
             var effective = profile.Effective;
             string requested = profile.Requested.Fps != effective.Fps ? $" · pidió {profile.Requested.Fps} FPS" : "";
-            card.Profile.Text = $"Perfil {effective.Height}p · {effective.Fps} FPS · {effective.Mbps} Mbps{requested}";
+            if (card.LastProfile != effective)
+            {
+                card.LastProfile = effective;
+                guest.Upload.Reset();
+            }
+            card.Profile.Text = guest.Upload.ShortfallMbps is { } delivered
+                ? UploadMeter.Describe(delivered, effective.Mbps)
+                : $"Perfil {effective.Height}p · {effective.Fps} FPS · {effective.Mbps} Mbps{requested}";
         }
     }
 
@@ -124,13 +137,13 @@ internal sealed partial class RemotePlayForm
     {
         var card = Smooth(new TableLayoutPanel
         {
-            ColumnCount = 1, RowCount = 6, Width = GuestCardWidth(), Height = 194,
+            ColumnCount = 1, RowCount = 6, Width = GuestCardWidth(), Height = 212,
             Margin = new Padding(0, 10, 0, 0), Padding = new Padding(10), BackColor = Background
         });
         card.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         card.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
         card.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
-        card.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute, 40)); // Two lines when the connection falls short.
         card.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         card.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 

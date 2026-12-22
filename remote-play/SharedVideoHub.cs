@@ -17,10 +17,11 @@ internal sealed class SharedVideoHub
 
     internal async Task<bool> TrySendAsync(Profile profile, Stream video, Action<string> status,
         Func<Feed, CancellationToken, Task> capture, CancellationToken stop, TimeSpan? writeStallLimit = null,
-        Action? abortWriteOnStall = null, Action? trackSentFrames = null, Action? sentFrame = null)
+        Action? abortWriteOnStall = null, Action? trackSentFrames = null, Action? sentFrame = null,
+        UploadMeter? upload = null)
     {
         TimeSpan writeLimit = writeStallLimit ?? WriteStallLimit;
-        var subscriber = new Subscriber();
+        var subscriber = new Subscriber { Upload = upload };
         Feed feed;
         lock (gate)
         {
@@ -65,6 +66,7 @@ internal sealed class SharedVideoHub
             {
                 // If the write fails, QUIC may still be reading this memory: it's left to the garbage collector.
                 await WriteAsync(packet.Data.Memory);
+                upload?.Sent(packet.Data.Length);
                 packet.Data.Release();
                 if (packet.HasFrame) sentFrame?.Invoke();
             }
@@ -189,6 +191,7 @@ internal sealed class SharedVideoHub
         internal Channel<Packet> Packets { get; } = Channel.CreateBounded<Packet>(new BoundedChannelOptions(64)
             { SingleReader = false, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
         internal bool Started;
+        internal UploadMeter? Upload { get; init; }
 
         // The queue holds its own reference before the reader can see the packet.
         internal bool TryAdd(Packet packet)
@@ -201,6 +204,12 @@ internal sealed class SharedVideoHub
 
         internal bool WaitingForKeyframe = true;
 
+        internal void Skip()
+        {
+            PerformanceMetrics.SendDrop();
+            Upload?.Skipped();
+        }
+
         // Only skip a backlog at an independently decodable frame. If the reader
         // hasn't taken the FLV header yet, the replacement must include it.
         internal void CatchUp(int fps)
@@ -210,7 +219,7 @@ internal sealed class SharedVideoHub
             while (Packets.Reader.TryRead(out var old))
             {
                 if (old.StartsStream) Started = false;
-                if (old.HasFrame) PerformanceMetrics.SendDrop();
+                if (old.HasFrame) Skip();
                 old.Data.Release();
             }
             WaitingForKeyframe = true;
@@ -336,7 +345,7 @@ internal sealed class SharedVideoHub
                     }
                     else if (!subscriber.TryAdd(new Packet(tag, !configuration)))
                     {
-                        PerformanceMetrics.SendDrop();
+                        subscriber.Skip();
                         subscriber.WaitingForKeyframe = true;
                     }
                 }

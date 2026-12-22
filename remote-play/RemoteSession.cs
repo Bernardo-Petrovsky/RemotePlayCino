@@ -377,7 +377,7 @@ internal static class RemoteSession
             Task send = VideoFeed.SendAsync(video, modern, wantsH264, status, segment.Token, effective,
                 current.Encoder, current.Display, lowLatency, shared, SupportsDynamicVideo(client.NegotiatedApplicationProtocol)
                     ? () => video.Abort(QuicAbortDirection.Write, VideoProfileChanged) : null,
-                guest.TrackSentFrames, guest.RecordSentFrame, current.Capture);
+                guest.TrackSentFrames, guest.RecordSentFrame, current.Capture, guest.Upload);
             bool switching = false;
             try
             {

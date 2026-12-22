@@ -57,6 +57,7 @@ internal sealed class GuestSession(string name, string endpoint, GuestDevices de
     internal GuestVideoProfile? VideoProfile => Volatile.Read(ref videoProfile);
     internal void SetVideoProfile(VideoQuality requested, VideoQuality effective) =>
         Volatile.Write(ref videoProfile, new GuestVideoProfile(requested, effective));
+    internal UploadMeter Upload { get; } = new();
     private long sentFrames;
     private int measuresSentFrames;
     // This count reflects complete frames submitted to QUIC. Only the client can report presentation.

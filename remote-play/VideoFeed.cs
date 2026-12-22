@@ -36,7 +36,8 @@ internal static class VideoFeed
     internal static async Task SendAsync(Stream stream, bool modern, bool wantsH264,
         Action<string> status, CancellationToken stop, VideoQuality? requested = null, int encoder = 0,
         int display = 0, bool lowLatency = false, SharedVideoHub? shared = null, Action? abortWriteOnStall = null,
-        Action? trackSentFrames = null, Action? sentFrame = null, NvidiaCapture capture = NvidiaCapture.Automatic)
+        Action? trackSentFrames = null, Action? sentFrame = null, NvidiaCapture capture = NvidiaCapture.Automatic,
+        UploadMeter? upload = null)
     {
         var selected = (VideoEncoder)encoder;
         if (selected is not (VideoEncoder.Automatic or VideoEncoder.Nvidia))
@@ -117,7 +118,7 @@ internal static class VideoFeed
 
             if (shared is not null && await shared.TrySendAsync(new(size, fps, quality.Mbps, outputIndex, encoder, capture),
                 stream, status, (feed, token) => CaptureSharedAsync(plans, size, fps, feed, token), stop,
-                abortWriteOnStall is not null ? TimeSpan.FromSeconds(8) : null, abortWriteOnStall, trackSentFrames, sentFrame))
+                abortWriteOnStall is not null ? TimeSpan.FromSeconds(8) : null, abortWriteOnStall, trackSentFrames, sentFrame, upload))
                 return;
 
             string[] container = lowLatency

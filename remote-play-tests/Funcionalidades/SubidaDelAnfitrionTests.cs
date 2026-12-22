@@ -65,12 +65,12 @@ public sealed class SubidaDelAnfitrionTests
     [Fact]
     public void El_consejo_deja_margen_y_usa_una_opcion_que_existe()
     {
-        string texto = UploadMeter.Describe(40, 100);
+        string texto = UploadMeter.Describe(40, 100, Qualities.BandwidthOptions);
         int sugerido = Qualities.BandwidthOptions.Where(opcion => opcion > 0 && opcion <= 32).Max();
 
         Assert.Contains("pasan 40 de 100 Mbps", texto);
         Assert.Contains($"en {sugerido} Mbps", texto);
-        Assert.Contains("resolución menor", UploadMeter.Describe(1, 25));
+        Assert.Contains("resolución menor", UploadMeter.Describe(1, 25, Qualities.BandwidthOptions));
     }
 
     [Fact]

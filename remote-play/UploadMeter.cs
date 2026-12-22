@@ -40,9 +40,9 @@ internal sealed class UploadMeter
     }
 
     /// <summary>What the host reads on the guest's card, with the highest limit that leaves a 20 % margin.</summary>
-    internal static string Describe(double deliveredMbps, int wantedMbps)
+    internal static string Describe(double deliveredMbps, int wantedMbps, IEnumerable<int> limits)
     {
-        int limit = Qualities.BandwidthOptions.Where(option => option > 0 && option <= deliveredMbps * 0.8).DefaultIfEmpty(0).Max();
+        int limit = limits.Where(option => option > 0 && option <= deliveredMbps * 0.8).DefaultIfEmpty(0).Max();
         string advice = limit > 0 ? $"Prueba «Video por invitado» en {limit} Mbps." : "Pide al invitado una resolución menor.";
         return $"⚠ La conexión no alcanza: pasan {deliveredMbps:0} de {wantedMbps} Mbps. {advice}";
     }

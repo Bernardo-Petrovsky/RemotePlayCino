@@ -128,7 +128,7 @@ internal sealed partial class RemotePlayForm
                 guest.Upload.Reset();
             }
             card.Profile.Text = guest.Upload.ShortfallMbps is { } delivered
-                ? UploadMeter.Describe(delivered, effective.Mbps)
+                ? UploadMeter.Describe(delivered, effective.Mbps, Qualities.BandwidthOptions)
                 : $"Perfil {effective.Height}p · {effective.Fps} FPS · {effective.Mbps} Mbps{requested}";
         }
     }

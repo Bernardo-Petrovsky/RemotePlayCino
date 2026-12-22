@@ -64,7 +64,7 @@ public class SharedCaptureTests
     {
         var queue = new SharedVideoHub.Subscriber { Started = true, WaitingForKeyframe = false };
         for (int i = 0; i < 6; ++i)
-            Assert.True(queue.Packets.Writer.TryWrite(new([1], true, headerQueued && i == 0)));
+            Assert.True(queue.Packets.Writer.TryWrite(new(new(1), true, headerQueued && i == 0)));
         queue.CatchUp(120);
         Assert.Equal(6, queue.Packets.Reader.Count);
         queue.CatchUp(60);

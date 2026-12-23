@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace RemotePlay;
 
-/// <summary>Looks for a newer release on GitHub, downloads it, checks its SHA-256 and swaps the program folder after exit.</summary>
+/// <summary>Looks for a newer release on GitHub, downloads it, checks its SHA-256 and signature, and swaps the program folder after exit.</summary>
 internal static class Updater
 {
     internal const string Repository = "Bernardo-Petrovsky/RemotePlayCino";
@@ -16,7 +16,7 @@ internal static class Updater
 
     private static readonly HttpClient Http = CreateClient();
 
-    internal sealed record Release(string Version, Uri Package, string Sha256, long Size)
+    internal sealed record Release(string Version, Uri Package, string Sha256, long Size, string? Signature = null)
     {
         internal bool IsExecutable => Package.AbsolutePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
     }
@@ -50,8 +50,10 @@ internal static class Updater
         return await ReadReleaseAsync(json.RootElement, timeout.Token);
     }
 
-    internal static async Task<Release?> ReadReleaseAsync(JsonElement root, CancellationToken stop)
+    internal static async Task<Release?> ReadReleaseAsync(JsonElement root, CancellationToken stop,
+        string publicKey = UpdateKey.Public, Func<Uri, CancellationToken, Task<string>>? download = null)
     {
+        download ??= DownloadTextAsync;
         string tag = root.GetProperty("tag_name").GetString() ?? "";
         if (!Version.TryParse(tag.TrimStart('v', 'V'), out Version? latest))
             throw new InvalidOperationException($"La versión «{tag}» no tiene un número válido.");
@@ -82,19 +84,44 @@ internal static class Updater
             hash = text[7..];
         else
         {
-            string checksumName = zip.GetProperty("name").GetString() + ".sha256";
-            foreach (JsonElement sum in root.GetProperty("assets").EnumerateArray())
-            {
-                if (!string.Equals(sum.GetProperty("name").GetString(), checksumName, StringComparison.OrdinalIgnoreCase)) continue;
-                var sumUrl = new Uri(sum.GetProperty("browser_download_url").GetString() ?? "");
-                if (IsTrusted(sumUrl))
-                    hash = (await Http.GetStringAsync(sumUrl, stop)).Split(' ', '\t', '\r', '\n')[0];
-                break;
-            }
+            if (FindAsset(root, zip.GetProperty("name").GetString() + ".sha256") is { } sumUrl)
+                hash = (await download(sumUrl, stop)).Split(' ', '\t', '\r', '\n')[0];
         }
         if (hash is null || hash.Length != 64 || !hash.All(Uri.IsHexDigit))
             throw new InvalidOperationException("La versión no trae una huella SHA-256 válida; por seguridad no se instala.");
-        return new Release(latest.ToString(), url, hash.ToLowerInvariant(), size);
+        string? signature = null;
+        if (publicKey.Length > 0)
+        {
+            // Whoever controls the GitHub account can replace the package and its hash, but not sign them.
+            if (FindAsset(root, zip.GetProperty("name").GetString() + ".sig") is { } signatureUrl)
+                signature = await download(signatureUrl, stop);
+            if (!UpdateSignature.IsValid(publicKey, Convert.FromHexString(hash), signature))
+                throw new InvalidOperationException("La versión nueva no tiene una firma válida del autor; por seguridad no se instala.");
+        }
+        return new Release(latest.ToString(), url, hash.ToLowerInvariant(), size, signature);
+    }
+
+    private static Uri? FindAsset(JsonElement root, string name)
+    {
+        foreach (JsonElement asset in root.GetProperty("assets").EnumerateArray())
+        {
+            if (!string.Equals(asset.GetProperty("name").GetString(), name, StringComparison.OrdinalIgnoreCase)) continue;
+            var url = new Uri(asset.GetProperty("browser_download_url").GetString() ?? "");
+            return IsTrusted(url) ? url : null;
+        }
+        return null;
+    }
+
+    private static async Task<string> DownloadTextAsync(Uri url, CancellationToken stop)
+    {
+        using HttpResponseMessage response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, stop);
+        response.EnsureSuccessStatusCode();
+        if (response.RequestMessage?.RequestUri is { } finalUrl && !IsTrusted(finalUrl))
+            throw new InvalidOperationException("La descarga se redirigió fuera de GitHub.");
+        await using Stream source = await response.Content.ReadAsStreamAsync(stop);
+        var buffer = new byte[4096];
+        int length = await source.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, stop);
+        return System.Text.Encoding.ASCII.GetString(buffer, 0, length);
     }
 
     /// <summary>Downloads and verifies the package, unpacks it and returns the script that swaps the files once this program exits.</summary>

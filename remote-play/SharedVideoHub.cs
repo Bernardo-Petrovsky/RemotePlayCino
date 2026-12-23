@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Threading.Channels;
 using System.Diagnostics;
@@ -16,10 +17,11 @@ internal sealed class SharedVideoHub
 
     internal async Task<bool> TrySendAsync(Profile profile, Stream video, Action<string> status,
         Func<Feed, CancellationToken, Task> capture, CancellationToken stop, TimeSpan? writeStallLimit = null,
-        Action? abortWriteOnStall = null, Action? trackSentFrames = null, Action? sentFrame = null)
+        Action? abortWriteOnStall = null, Action? trackSentFrames = null, Action? sentFrame = null,
+        UploadMeter? upload = null)
     {
         TimeSpan writeLimit = writeStallLimit ?? WriteStallLimit;
-        var subscriber = new Subscriber();
+        var subscriber = new Subscriber { Upload = upload };
         Feed feed;
         lock (gate)
         {
@@ -62,7 +64,10 @@ internal sealed class SharedVideoHub
             trackSentFrames?.Invoke();
             await foreach (Packet packet in subscriber.Packets.Reader.ReadAllAsync(stop))
             {
-                await WriteAsync(packet.Data);
+                // If the write fails, QUIC may still be reading this memory: it's left to the garbage collector.
+                await WriteAsync(packet.Data.Memory);
+                upload?.Sent(packet.Data.Length);
+                packet.Data.Release();
                 if (packet.HasFrame) sentFrame?.Invoke();
             }
             throw new VideoCaptureInterruptedException(feed.Interruption);
@@ -94,6 +99,8 @@ internal sealed class SharedVideoHub
             lock (gate)
             {
                 feed.Subscribers.Remove(subscriber);
+                while (subscriber.Packets.Reader.TryRead(out Packet pending))
+                    pending.Data.Release();
                 last = feed.Subscribers.Count == 0;
                 if (last)
                     Forget(profile, feed);
@@ -137,7 +144,46 @@ internal sealed class SharedVideoHub
             feeds.Remove(profile);
     }
 
-    internal readonly record struct Packet(byte[] Data, bool HasFrame, bool StartsStream = false);
+    internal readonly record struct Packet(FrameBuffer Data, bool HasFrame, bool StartsStream = false);
+
+    /// <summary>
+    /// One encoded packet in reusable memory. The capture and every guest's queue hold a reference;
+    /// the memory goes back to the pool when the last one releases it.
+    /// </summary>
+    internal sealed class FrameBuffer(int length)
+    {
+        private readonly byte[] array = ArrayPool<byte>.Shared.Rent(length);
+        private int references = 1;
+
+        internal Memory<byte> Memory => array.AsMemory(0, length);
+        internal Span<byte> Span => array.AsSpan(0, length);
+        internal int Length => length;
+
+        internal static FrameBuffer Join(params ReadOnlySpan<ReadOnlyMemory<byte>> parts)
+        {
+            int total = 0;
+            foreach (ReadOnlyMemory<byte> part in parts) total += part.Length;
+            var joined = new FrameBuffer(total);
+            int offset = 0;
+            foreach (ReadOnlyMemory<byte> part in parts)
+            {
+                part.CopyTo(joined.Memory[offset..]);
+                offset += part.Length;
+            }
+            return joined;
+        }
+
+        internal void Retain() => Interlocked.Increment(ref references);
+
+        internal void Release()
+        {
+            int left = Interlocked.Decrement(ref references);
+            if (left == 0)
+                ArrayPool<byte>.Shared.Return(array);
+            else if (left < 0)
+                throw new InvalidOperationException("El paquete de video ya se había liberado.");
+        }
+    }
 
     internal sealed class Subscriber
     {
@@ -145,7 +191,24 @@ internal sealed class SharedVideoHub
         internal Channel<Packet> Packets { get; } = Channel.CreateBounded<Packet>(new BoundedChannelOptions(64)
             { SingleReader = false, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
         internal bool Started;
+        internal UploadMeter? Upload { get; init; }
+
+        // The queue holds its own reference before the reader can see the packet.
+        internal bool TryAdd(Packet packet)
+        {
+            packet.Data.Retain();
+            if (Packets.Writer.TryWrite(packet)) return true;
+            packet.Data.Release();
+            return false;
+        }
+
         internal bool WaitingForKeyframe = true;
+
+        internal void Skip()
+        {
+            PerformanceMetrics.SendDrop();
+            Upload?.Skipped();
+        }
 
         // Only skip a backlog at an independently decodable frame. If the reader
         // hasn't taken the FLV header yet, the replacement must include it.
@@ -156,7 +219,8 @@ internal sealed class SharedVideoHub
             while (Packets.Reader.TryRead(out var old))
             {
                 if (old.StartsStream) Started = false;
-                if (old.HasFrame) PerformanceMetrics.SendDrop();
+                if (old.HasFrame) Skip();
+                old.Data.Release();
             }
             WaitingForKeyframe = true;
         }
@@ -200,15 +264,22 @@ internal sealed class SharedVideoHub
                 int size = tagHeader[1] << 16 | tagHeader[2] << 8 | tagHeader[3];
                 if (size > MaxTagBytes)
                     throw new IOException("El codificador produjo un paquete de video demasiado grande.");
-                var tag = new byte[TagHeaderSize + size + sizeof(uint)];
-                tagHeader.CopyTo(tag, 0);
-                await ReadExactlyAsync(tag.AsMemory(TagHeaderSize));
+                var tag = new FrameBuffer(TagHeaderSize + size + sizeof(uint));
+                tagHeader.CopyTo(tag.Memory);
+                await ReadExactlyAsync(tag.Memory[TagHeaderSize..]);
+                Accept(tag, size);
+                tag.Release();
+            }
+
+            void Accept(FrameBuffer packet, int size)
+            {
+                Span<byte> tag = packet.Span;
                 if (tag[0] != 9 || size < 5 || (tag[TagHeaderSize] & 0x0f) != 7)
-                    continue;
+                    return;
                 if (tag[TagHeaderSize + 1] == 0)
                 {
-                    config = tag;
-                    Publish(header, config, tag, false, configuration: true);
+                    config = tag.ToArray();
+                    Publish(header, config, packet, false, configuration: true);
                 }
                 else if (config is not null && tag[TagHeaderSize + 1] == 1)
                 {
@@ -237,7 +308,7 @@ internal sealed class SharedVideoHub
                     }
                     previousFrame = now;
                     previousPts = pts;
-                    Publish(header, config, tag, keyframe, configuration: false);
+                    Publish(header, config, packet, keyframe, configuration: false);
                 }
             }
 
@@ -250,12 +321,12 @@ internal sealed class SharedVideoHub
             }
         }
 
-        private void Publish(byte[] header, byte[] config, byte[] tag, bool keyframe, bool configuration)
+        private void Publish(byte[] header, byte[] config, FrameBuffer tag, bool keyframe, bool configuration)
         {
             lock (gate)
             {
-                byte[]? initial = null;
-                byte[]? resume = null;
+                FrameBuffer? initial = null;
+                FrameBuffer? resume = null;
                 foreach (Subscriber subscriber in Subscribers)
                 {
                     if (keyframe && !configuration) subscriber.CatchUp(profile.Fps);
@@ -263,19 +334,23 @@ internal sealed class SharedVideoHub
                     {
                         if (!keyframe || configuration)
                             continue;
-                        byte[] start = subscriber.Started ? resume ??= [.. config, .. tag] : initial ??= [.. header, .. config, .. tag];
-                        if (subscriber.Packets.Writer.TryWrite(new Packet(start, true, !subscriber.Started)))
+                        FrameBuffer start = subscriber.Started
+                            ? resume ??= FrameBuffer.Join(config, tag.Memory)
+                            : initial ??= FrameBuffer.Join(header, config, tag.Memory);
+                        if (subscriber.TryAdd(new Packet(start, true, !subscriber.Started)))
                         {
                             subscriber.Started = true;
                             subscriber.WaitingForKeyframe = false;
                         }
                     }
-                    else if (!subscriber.Packets.Writer.TryWrite(new Packet(tag, !configuration)))
+                    else if (!subscriber.TryAdd(new Packet(tag, !configuration)))
                     {
-                        PerformanceMetrics.SendDrop();
+                        subscriber.Skip();
                         subscriber.WaitingForKeyframe = true;
                     }
                 }
+                initial?.Release();
+                resume?.Release();
             }
         }
     }

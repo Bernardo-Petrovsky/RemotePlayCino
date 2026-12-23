@@ -19,6 +19,11 @@
     <DebugType>embedded</DebugType>
     <NuGetAuditMode>all</NuGetAuditMode>
     <WarningsAsErrors>$(WarningsAsErrors);NU1903;NU1904</WarningsAsErrors>
+    <!-- A broken .NET security rule stops the build. Two are off on purpose: QUIC only works with TLS 1.3 (CA5398), and
+         networks that block revocation checks would never be able to update (CA5399); downloads are verified separately. -->
+    <AnalysisModeSecurity>All</AnalysisModeSecurity>
+    <NoWarn>$(NoWarn);CA5398;CA5399</NoWarn>
+    <WarningsAsErrors>$(WarningsAsErrors);CA2100;CA2119;CA2153;CA2300;CA2301;CA2302;CA2305;CA2310;CA2311;CA2312;CA2315;CA2321;CA2322;CA2326;CA2327;CA2328;CA2329;CA2330;CA2350;CA2351;CA2352;CA2353;CA2354;CA2355;CA2356;CA2361;CA2362;CA3001;CA3002;CA3003;CA3004;CA3005;CA3006;CA3007;CA3008;CA3009;CA3010;CA3011;CA3012;CA3061;CA3075;CA3076;CA3077;CA3147;CA5350;CA5351;CA5358;CA5359;CA5360;CA5361;CA5362;CA5363;CA5364;CA5365;CA5366;CA5367;CA5368;CA5369;CA5370;CA5371;CA5372;CA5373;CA5374;CA5375;CA5376;CA5377;CA5378;CA5379;CA5380;CA5381;CA5382;CA5383;CA5384;CA5385;CA5386;CA5387;CA5388;CA5389;CA5390;CA5391;CA5392;CA5393;CA5394;CA5395;CA5396;CA5397;CA5400;CA5401;CA5402;CA5403;CA5404;CA5405</WarningsAsErrors>
     <!-- The portable adds ILLink/runtime dependencies; keep its lock separate from normal builds and tests. -->
     <NuGetLockFilePath Condition="'$(PublishSingleFile)' == 'true'">packages.portable.lock.json</NuGetLockFilePath>
   </PropertyGroup>

@@ -9,6 +9,7 @@
   <ItemGroup>
     <Using Include="System.Drawing" />
     <Compile Include="$(ProductionSourcesRoot)/SharedVideoHub.cs" Link="SharedVideoHub.cs" />
+    <Compile Include="$(ProductionSourcesRoot)/UploadMeter.cs" Link="UploadMeter.cs" />
     <Compile Include="$(ProductionSourcesRoot)/PerformanceMetrics.cs" Link="PerformanceMetrics.cs" />
     <Compile Include="$(ProductionSourcesRoot)/VideoStreamLifetime.cs" Link="VideoStreamLifetime.cs" />
     <Compile Include="$(ProductionSourcesRoot)/VideoTransferMonitor.cs" Link="VideoTransferMonitor.cs"

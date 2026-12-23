@@ -11,6 +11,7 @@ dist/
 *.pfx
 *.p12
 *.key
+*.pem
 .env
 .env.*
 build-request.txt

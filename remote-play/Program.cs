@@ -86,7 +86,7 @@ internal sealed partial class RemotePlayForm : Form
     private readonly System.Windows.Forms.Timer updateUi = new() { Interval = 125 };
     private CancellationTokenSource? hostStop;
     private CancellationTokenSource? clientStop;
-    private const int MaxReconnects = 5;
+    private const int MaxReconnects = RecoveryPolicy.Limit;
     private int reconnectAttempts;
     private CancellationTokenSource? reconnectDelay;
     private bool reconnectPending => reconnectDelay is not null;
@@ -432,7 +432,7 @@ internal sealed partial class RemotePlayForm : Form
         bool lostConnection = automatic;
         bool retry = false;
         long connectedAt = 0;
-        long firstFrameAt = 0;
+        var recovery = new RecoveryPolicy();
         video.CaptureInput = false;
         activeClientProfile = ReadClientProfile();
         clientConnected = false;
@@ -468,8 +468,7 @@ internal sealed partial class RemotePlayForm : Form
                 }),
                 frame =>
                 {
-                    if (Volatile.Read(ref firstFrameAt) == 0)
-                        Interlocked.CompareExchange(ref firstFrameAt, Stopwatch.GetTimestamp(), 0);
+                    recovery.Frame(Environment.TickCount64);
                     QueueFrame(frame);
                 }, () => controllers?.Poll(), stop.Token,
                 codec => Post(() => clientCodec = codec), options,
@@ -505,15 +504,20 @@ internal sealed partial class RemotePlayForm : Form
         }
         catch (Exception ex)
         {
+            ConnectionLog.Note(RecoveryPolicy.Describe(ex, connectedAt == 0 ? 0 : Environment.TickCount64 - connectedAt));
             clientStatus.Text = ex is OperationCanceledException ? "Se agotó el tiempo de espera" : ex.Message;
             lostConnection |= clientConnected;
         }
         finally
         {
-            long videoStarted = Volatile.Read(ref firstFrameAt);
-            if (videoStarted != 0 && Stopwatch.GetElapsedTime(videoStarted) >= TimeSpan.FromSeconds(5))
+            if (recovery.Stable)
                 reconnectAttempts = 0;
-            retry = lostConnection && !stop.IsCancellationRequested && !closing && reconnectAttempts < MaxReconnects;
+            retry = RecoveryPolicy.CanRetry(lostConnection, stop.IsCancellationRequested, closing, reconnectAttempts);
+            if (lostConnection && !retry && !closing && !stop.IsCancellationRequested)
+            {
+                clientStatus.Text = "No se pudo recuperar la conexión. Pulsa Conectar para volver a intentarlo.";
+                ConnectionLog.Note("Cliente · se agotaron los reintentos de conexión.");
+            }
             clientStop = null;
             clientConnected = false;
             liveDesktopPermissions = false;
@@ -550,7 +554,7 @@ internal sealed partial class RemotePlayForm : Form
         SetClientConnectionFields(readOnly: true);
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(Math.Min(reconnectAttempts, 4)), delay.Token);
+            await Task.Delay(RecoveryPolicy.Delay(reconnectAttempts), delay.Token);
             if (!closing && ReferenceEquals(reconnectDelay, delay))
             {
                 reconnectDelay = null;

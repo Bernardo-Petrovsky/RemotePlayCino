@@ -124,16 +124,22 @@ internal static class Updater
         return System.Text.Encoding.ASCII.GetString(buffer, 0, length);
     }
 
-    /// <summary>Downloads and verifies the package, unpacks it and returns the script that swaps the files once this program exits.</summary>
-    internal static async Task<string> PrepareAsync(Release release, Action<string> status, CancellationToken stop = default)
-    {
-        string target = AppContext.BaseDirectory.TrimEnd('\\');
-        if (target.IndexOfAny(['%', '!', '^', '&', '"']) >= 0)
-            throw new InvalidOperationException("La carpeta del programa tiene caracteres que impiden actualizar solo. Descarga la versión nueva a mano.");
+    internal sealed record UpdatePlan(string StageDirectory, string ManifestHash);
 
-        CleanupOld();
-        string work = Path.Combine(Path.GetTempPath(), "RemotePlayCino-update-" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(work);
+    internal static async Task<UpdatePlan> PrepareAsync(Release release, Action<string> status, CancellationToken stop = default)
+    {
+        string target = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        string work = Directory.CreateTempSubdirectory("RemotePlayCino-update-").FullName;
+        try
+        {
+            return await DownloadAsync(release, status, stop, target, work);
+        }
+        finally { Cleanup(work); }
+    }
+
+    private static async Task<UpdatePlan> DownloadAsync(Release release, Action<string> status,
+        CancellationToken stop, string target, string work)
+    {
         string zipPath = Path.Combine(work, release.IsExecutable ? "paquete.exe" : "paquete.zip");
 
         status("Descargando… 0 %");
@@ -162,6 +168,8 @@ internal static class Updater
             }
         }
 
+        if (new FileInfo(zipPath).Length != release.Size)
+            throw new InvalidDataException("El tamaño descargado no coincide con el anunciado.");
         status("Comprobando la huella…");
         string actual;
         await using (FileStream check = File.OpenRead(zipPath))
@@ -169,6 +177,7 @@ internal static class Updater
         if (!actual.Equals(release.Sha256, StringComparison.Ordinal))
             throw new InvalidOperationException("La huella del paquete no coincide; se descartó la descarga.");
 
+        VerifySignature(release, actual, UpdateKey.Public);
         status("Descomprimiendo…");
         string unpacked = Path.Combine(work, "nuevo");
         if (release.IsExecutable)
@@ -188,29 +197,86 @@ internal static class Updater
         }
 
         ValidateExecutable(Path.Combine(source2, "RemotePlayCino.exe"), release.Version);
-        string script = Path.Combine(work, "actualizar.cmd");
-        File.WriteAllText(script, string.Join("\r\n",
-            "@echo off",
-            $"set \"SRC={source2}\"",
-            $"set \"DEST={target}\"",
-            $"set \"WORK={work}\"",
-            $"set \"PID={Environment.ProcessId}\"",
-            ":wait",
-            "tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul",
-            "if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto wait)",
-            "xcopy \"%SRC%\\*\" \"%DEST%\" /E /Y /Q >nul",
-            "start \"\" \"%DEST%\\RemotePlayCino.exe\"",
-            "cd /d \"%TEMP%\"",
-            "rd /s /q \"%WORK%\" 2>nul",
-            ""));
-        return script;
+        stop.ThrowIfCancellationRequested();
+        return Stage(source2, target, release.IsExecutable ? actual : null);
     }
 
-    internal static void Launch(string script) =>
-        Process.Start(new ProcessStartInfo(script)
+    internal static void VerifySignature(Release release, string actual, string key)
+    {
+        if (key.Length > 0 && !UpdateSignature.IsValid(key, Convert.FromHexString(actual), release.Signature))
+            throw new InvalidDataException("La firma del paquete descargado no es válida.");
+    }
+
+    private static string Digest(string file)
+    {
+        using var stream = File.OpenRead(file);
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
+
+    internal static UpdatePlan Stage(string source, string target, string? executableHash = null)
+    {
+        string stage = Path.Combine(target, ".rpc-update-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stage);
+        try
         {
-            UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Path.GetTempPath()
-        });
+            var files = new List<object>();
+            foreach (string path in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(source, path);
+                if (relative.Split(Path.DirectorySeparatorChar).Any(part =>
+                    part.Equals("Datos", StringComparison.OrdinalIgnoreCase) || part.EndsWith(' ') || part.EndsWith('.') ||
+                    part.Contains(':') || part.StartsWith(".rpc-update-", StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("Ruta reservada en el paquete.");
+                string id = $"{files.Count}.new";
+                string staged = Path.Combine(stage, id);
+                File.Copy(path, staged);
+                string hash = Digest(staged);
+                if (executableHash is not null && (!relative.Equals("RemotePlayCino.exe", StringComparison.OrdinalIgnoreCase)
+                    || !hash.Equals(executableHash, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("El archivo preparado no coincide con el ejecutable firmado.");
+                files.Add(new { Path = relative, Id = id, Hash = hash });
+            }
+            if (files.Count == 0) throw new InvalidDataException("El paquete está vacío.");
+            string manifest = Path.Combine(stage, "manifest.json");
+            File.WriteAllText(manifest, JsonSerializer.Serialize(files));
+            return new(stage, Digest(manifest));
+        }
+        catch
+        {
+            Cleanup(stage);
+            throw;
+        }
+    }
+
+    internal static ProcessStartInfo Worker(UpdatePlan plan, int parentId, bool simulateLaunchFailure = false)
+    {
+        using var reader = new StreamReader(typeof(Updater).Assembly.GetManifestResourceStream("RemotePlay.ApplyUpdate.ps1")!);
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory,
+            ArgumentList = { "-NoProfile", "-NonInteractive", "-Command", reader.ReadToEnd() }
+        };
+        start.Environment["PSModulePath"] = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules");
+        start.Environment["RPC_UPDATE_STAGE"] = plan.StageDirectory;
+        start.Environment["RPC_UPDATE_HASH"] = plan.ManifestHash;
+        start.Environment["RPC_UPDATE_PARENT"] = parentId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        start.Environment["RPC_UPDATE_TEST_FAILURE"] = simulateLaunchFailure ? "1" : "0";
+        return start;
+    }
+
+    internal static void Launch(UpdatePlan plan)
+    {
+        try
+        {
+            using var worker = Process.Start(Worker(plan, Environment.ProcessId))
+                ?? throw new InvalidOperationException("No se pudo iniciar la actualización.");
+        }
+        catch
+        {
+            Cleanup(plan.StageDirectory);
+            throw;
+        }
+    }
 
     internal static void ValidateExecutable(string path, string expectedVersion)
     {
@@ -219,16 +285,12 @@ internal static class Updater
             throw new InvalidDataException("El ejecutable descargado no corresponde a la versión publicada. No se instaló.");
     }
 
-    private static void CleanupOld()
+    private static void Cleanup(string path)
     {
-        try
-        {
-            foreach (string folder in Directory.GetDirectories(Path.GetTempPath(), "RemotePlayCino-update-*"))
-                Directory.Delete(folder, recursive: true);
-        }
+        try { Directory.Delete(path, recursive: true); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Trace.Note($"No se pudo limpiar una actualización anterior: {ex.Message}");
+            Trace.Note($"No se pudo limpiar la carpeta temporal de actualización: {ex.Message}");
         }
     }
 }

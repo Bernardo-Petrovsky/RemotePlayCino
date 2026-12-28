@@ -2,7 +2,7 @@
 
 Portable screen, audio and gamepad sharing for Windows, with access controlled by the host.
 
-**[RemotePlayCino 0.16.2](docs/release-0.16.2.md)** supports eight guests with Xbox 360 virtual controllers. XInput exposes four slots. NextSync 1.2.3 can read additional controllers via XUSB and receive motion and identity by ViGEm device. Use one input path per player to avoid duplicates with other applications.
+**[RemotePlayCino 0.16.3](docs/release-0.16.3.md)** supports eight guests with Xbox 360 virtual controllers. XInput exposes four slots. NextSync 1.2.3 can read additional controllers via XUSB and receive motion and identity by ViGEm device. Use one input path per player to avoid duplicates with other applications.
 
 RemotePlayCino captures a Windows display, encodes video locally and sends it directly to invited guests over QUIC. Guests can send gamepad, keyboard and mouse input when the host permits it. Connections use an access code, and the host can require manual admission and manage each guest's input permissions.
 
@@ -10,7 +10,7 @@ RemotePlayCino captures a Windows display, encodes video locally and sends it di
 
 Download **RemotePlayCino.exe** from [Releases](https://github.com/Bernardo-Petrovsky/RemotePlayCino/releases). Save it in a writable folder and run it. No installer or manual ZIP extraction is required. The portable prepares FFmpeg and its native dependencies next to the EXE. Preferences and appearance are kept in `Datos`; keep that folder when moving your existing profile. Share only the EXE to give someone a clean copy.
 
-The accompanying `.exe.sha256` file is a download checksum, not a signing certificate. Current public releases are unsigned.
+The accompanying `.exe.sha256` file is a download checksum, not a signing certificate. The `.exe.sig` file authenticates updates in the app. The Windows executable does not yet have an Authenticode signature.
 
 The host selects **Compartir pantalla** and gives the guest the host address, UDP port (default **48123**) and access code. A guest on another network needs the host's public address and a working route through the host's router/firewall. Admit only guests you trust. Internet routing and available upload bandwidth affect connection quality.
 

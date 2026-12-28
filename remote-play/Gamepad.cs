@@ -72,7 +72,15 @@ internal static class XInput
     }
 }
 
-internal sealed class VirtualPad : IDisposable
+internal interface IPadOutput : IDisposable
+{
+    int BusRoute { get; }
+    int Slot { get; }
+    event Action<byte, byte>? Vibration;
+    void Update(PadState state);
+}
+
+internal sealed class VirtualPad : IPadOutput
 {
     private static int ownSlots;
     private static readonly Lock OwnGate = new();
@@ -81,7 +89,7 @@ internal sealed class VirtualPad : IDisposable
     private long nextSlotProbe;
     // The bus address also identifies pads without an XInput slot. The pinned
     // ViGEm client exposes the address only through its internal native binding.
-    internal int BusRoute { get; }
+    public int BusRoute { get; }
     private static int ReadBusRoute(IXbox360Controller controller)
     {
         const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic;
@@ -98,11 +106,11 @@ internal sealed class VirtualPad : IDisposable
         return -1;
     }
     // Vibration the game or NextSync writes to this pad (large motor, small motor); raised on a ViGEm thread.
-    internal event Action<byte, byte>? Vibration;
+    public event Action<byte, byte>? Vibration;
     private void OnFeedback(object sender, Xbox360FeedbackReceivedEventArgs e) => Vibration?.Invoke(e.LargeMotor, e.SmallMotor);
 
     // XInput slot (0-3) of this pad, or -1 while XInput has not assigned one yet.
-    internal int Slot
+    public int Slot
     {
         get
         {
@@ -177,7 +185,7 @@ internal sealed class VirtualPad : IDisposable
         }
     }
 
-    internal void Update(PadState state)
+    public void Update(PadState state)
     {
         if (pad is null) return;
         pad.ButtonState = state.Buttons;

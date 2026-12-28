@@ -8,6 +8,15 @@ public sealed class ActualizacionesTests
     private static readonly string Huella = new('a', 64);
     private const string Descarga = "https://github.com/Bernardo-Petrovsky/RemotePlayCino/releases/download/v99.0.0/RemotePlayCino.exe";
 
+    [Fact]
+    public async Task Una_actualizacion_sin_firma_respeta_la_clave_configurada()
+    {
+        if (string.IsNullOrEmpty(UpdateKey.Public))
+            Assert.NotNull(await Leer("v99.0.0"));
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Leer("v99.0.0"));
+    }
+
     private static Task<Updater.Release?> Leer(string version, string url = Descarga, string? huella = null,
         long bytes = 1000, string archivo = "RemotePlayCino.exe")
     {
@@ -23,7 +32,19 @@ public sealed class ActualizacionesTests
     [Fact]
     public async Task Una_version_nueva_se_ofrece_con_su_huella()
     {
-        Updater.Release? version = await Leer("v99.0.0");
+        using var autor = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var firma = UpdateSignature.Sign(autor, Convert.FromHexString(Huella));
+        using var respuesta = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            tag_name = "v99.0.0",
+            assets = new object[]
+            {
+                new { name = "RemotePlayCino.exe", browser_download_url = Descarga, size = 1000, digest = "sha256:" + Huella },
+                new { name = "RemotePlayCino.exe.sig", browser_download_url = Descarga + ".sig" }
+            }
+        }));
+        Updater.Release? version = await Updater.ReadReleaseAsync(respuesta.RootElement, CancellationToken.None,
+            Convert.ToBase64String(autor.ExportSubjectPublicKeyInfo()), (_, _) => Task.FromResult(firma));
 
         Assert.NotNull(version);
         Assert.Equal(("99.0.0", Huella, 1000L), (version.Version, version.Sha256, version.Size));

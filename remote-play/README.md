@@ -1,4 +1,4 @@
-# RemotePlayCino 0.16.2 para Windows x64
+# RemotePlayCino 0.16.3 para Windows x64
 
 Aplicación portable de pantalla, audio y mandos mediante QUIC. El anfitrión controla la admisión y los permisos individuales de mando, teclado y mouse. El vídeo se codifica con FFmpeg; el audio usa PCM estéreo de 48 kHz. La reconexión puede recuperar una autorización temporal mientras el anfitrión siga activo; expulsar al invitado revoca su autorización.
 

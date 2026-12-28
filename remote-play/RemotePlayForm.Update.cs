@@ -72,18 +72,19 @@ internal sealed partial class RemotePlayForm
     {
         if (availableUpdate is not { } release || updating)
             return;
-        if (clientStop is not null || hostStop is not null)
+        if (clientStop is not null || reconnectPending || hostStop is not null)
         {
             updateStatus.Text = "Desconecta el cliente y detén el anfitrión antes de actualizar.";
             return;
         }
         updating = true;
+        hostButton.Enabled = clientButton.Enabled = false;
         checkUpdate.Enabled = installUpdate.Enabled = false;
         try
         {
-            string script = await Task.Run(() => Updater.PrepareAsync(release, text => Post(() => updateStatus.Text = text)));
+            var plan = await Task.Run(() => Updater.PrepareAsync(release, text => Post(() => updateStatus.Text = text)));
             updateStatus.Text = "Reiniciando con la versión nueva…";
-            Updater.Launch(script);
+            Updater.Launch(plan);
             Close();
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException
@@ -92,6 +93,7 @@ internal sealed partial class RemotePlayForm
             Trace.Note($"Actualización fallida: {ex.Message}");
             updateStatus.Text = "No se pudo actualizar: " + ex.Message;
             updating = false;
+            hostButton.Enabled = clientButton.Enabled = true;
             checkUpdate.Enabled = installUpdate.Enabled = true;
         }
     }

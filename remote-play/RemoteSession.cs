@@ -843,7 +843,8 @@ internal static class RemoteSession
     }
 
     internal static async Task ReceivePadAsync(Stream stream, Action<string> status, CancellationToken stop,
-        IdleTracker idle, bool lowLatency, bool managed, GuestSession guest, bool motion, MotionBridge? bridge = null)
+        IdleTracker idle, bool lowLatency, bool managed, GuestSession guest, bool motion, MotionBridge? bridge = null,
+        Func<IPadOutput>? createPad = null)
     {
         bridge ??= MotionBridge.Shared;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -863,7 +864,7 @@ internal static class RemoteSession
             try { await stream.WriteAsync(frame, token); }
             finally { writeGate.Release(); }
         }, relayStop.Token), CancellationToken.None);
-        VirtualPad? output = null;
+        IPadOutput? output = null;
         PadState? previous = null;
         bool driverFailed = false;
         long retryAt = 0;
@@ -1013,7 +1014,7 @@ internal static class RemoteSession
         void ReleasePad()
         {
             ResetBridge();
-            VirtualPad? detached = output;
+            IPadOutput? detached = output;
             output = null;
             relay?.Set(0, 0);
             try { detached?.Dispose(); }
@@ -1040,10 +1041,10 @@ internal static class RemoteSession
                 {
                     if (output is null)
                     {
-                        output = new VirtualPad();
+                        output = createPad is null ? new VirtualPad() : createPad();
                         if (relay is not null)
                             output.Vibration += relay.Set;
-                        status("Mando Xbox 360 virtual conectado");
+                        status(createPad is null ? "Mando Xbox 360 virtual conectado" : "Mando de prueba conectado");
                     }
                     output.Update(state.Value);
                 }

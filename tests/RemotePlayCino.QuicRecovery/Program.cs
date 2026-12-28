@@ -20,6 +20,8 @@ internal static partial class QuicRecoveryProbe
 
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["--eight-memory", var localPort, var length])
+            return await EightSoak(int.Parse(localPort), int.Parse(length), memoryOnly: true);
         if (args is ["--eight-soak", var port, var duration])
             return await EightSoak(int.Parse(port), int.Parse(duration));
         if (args is ["--input-recovery"])
@@ -134,6 +136,7 @@ internal static partial class QuicRecoveryProbe
         {
             ("Un reinicio QUIC interrumpe la entrada de decoder bloqueada", ResetDuringDecoderStallAsync),
             ("El flujo normal conserva todos los bytes", HealthyTransferAsync),
+            ("El cierre 8x8 distingue un reinicio previsto de un corte real", SoakShutdownRegressionAsync),
             ("La cancelación libera una entrada de decoder bloqueada", CancelAsync),
             ("El registro distingue decoder bloqueado de espera de red", DiagnoseDecoderAsync),
             ("Una pausa de recepción se recupera sin alterar los bytes", PauseNetworkAsync),
@@ -1415,7 +1418,7 @@ internal static partial class QuicRecoveryProbe
         internal QuicConnection Client => client;
         internal QuicConnection Server => server;
 
-        internal static async Task<Pair> CreateAsync(string applicationProtocol = "remote-play-local-test")
+        internal static async Task<Pair> CreateAsync(string applicationProtocol = "remote-play-local-test", long streamErrorCode = 0)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
             var protocol = new SslApplicationProtocol(applicationProtocol);
@@ -1427,7 +1430,7 @@ internal static partial class QuicRecoveryProbe
                 ApplicationProtocols = [protocol],
                 ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
                 {
-                    DefaultCloseErrorCode = 0, DefaultStreamErrorCode = 0,
+                    DefaultCloseErrorCode = 0, DefaultStreamErrorCode = streamErrorCode,
                     MaxInboundBidirectionalStreams = 1,
                     ServerAuthenticationOptions = new SslServerAuthenticationOptions
                     {
@@ -1439,7 +1442,7 @@ internal static partial class QuicRecoveryProbe
             Task<QuicConnection> accepting = listener.AcceptConnectionAsync(timeout.Token).AsTask();
             QuicConnection client = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
             {
-                RemoteEndPoint = listener.LocalEndPoint, DefaultCloseErrorCode = 0, DefaultStreamErrorCode = 0,
+                RemoteEndPoint = listener.LocalEndPoint, DefaultCloseErrorCode = 0, DefaultStreamErrorCode = streamErrorCode,
                 MaxInboundUnidirectionalStreams = 2,
                 ClientAuthenticationOptions = new SslClientAuthenticationOptions
                 {

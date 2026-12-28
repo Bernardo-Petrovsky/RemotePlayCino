@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>0.16.2</Version>
+    <Version>0.16.3</Version>
     <AssemblyName>RemotePlayCino</AssemblyName>
     <RootNamespace>RemotePlay</RootNamespace>
     <Product>RemotePlayCino</Product>
@@ -37,6 +37,7 @@
     <PackageReference Include="SonarAnalyzer.CSharp" Version="10.36.0.15337" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="ApplyUpdate.ps1" LogicalName="RemotePlay.ApplyUpdate.ps1" />
     <EmbeddedResource Include="Assets/GamepadCino.png" LogicalName="RemotePlay.Assets.GamepadCino.png" />
     <EmbeddedResource Include="Assets/GamepadCino.ico" LogicalName="RemotePlay.Assets.GamepadCino.ico" />
     <EmbeddedResource Include="Assets/DecoderProbe.h264" LogicalName="RemotePlay.Assets.DecoderProbe.h264" />

@@ -7,6 +7,9 @@ internal sealed partial class RemotePlayForm
     private readonly CheckBox nintendoLetters = new() { Text = "Usar letras Nintendo", AutoSize = true };
     private readonly Label controllerHint = new() { AutoSize = true };
     private readonly KeyboardPad keyboardPad = new();
+    private KeyboardProfiles keyboardProfiles = new();
+    private readonly ComboBox keyboardProfile = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private Control? keyboardProfileField;
     private ControllerInput? controllers;
     private string? controllerKey;
     private string controllerName = "Mando guardado";
@@ -16,7 +19,15 @@ internal sealed partial class RemotePlayForm
 
     private void InitializeControllers(AppSettings? settings)
     {
-        keyboardPad.Configure(new KeyboardBindings(settings?.ClientKeyboardMap));
+        keyboardProfiles = new KeyboardProfiles(settings?.ClientKeyboardProfiles, settings?.ClientKeyboardProfile, settings?.ClientKeyboardMap);
+        ApplyKeyboardProfiles();
+        keyboardProfile.SelectedIndexChanged += (_, _) =>
+        {
+            if (updatingControllers || keyboardProfile.SelectedIndex == keyboardProfiles.Selected) return;
+            keyboardProfiles.Select(keyboardProfile.SelectedIndex);
+            keyboardPad.Configure(keyboardProfiles.Active);
+            RefreshControllerHint();
+        };
         controllerKey = settings?.ClientControllerKey;
         if (controllerKey is null && settings?.ClientPad == 0) controllerKey = "";
         controllerName = GuestSession.CleanName(settings?.ClientControllerName);
@@ -38,6 +49,20 @@ internal sealed partial class RemotePlayForm
         { controllers.SetNintendoLetters(nintendoLetters.Checked); RefreshControllerHint(); };
         InitializeControllerTest(settings);
         RefreshControllerList();
+    }
+
+    private void ApplyKeyboardProfiles()
+    {
+        keyboardPad.Configure(keyboardProfiles.Active);
+        bool previous = updatingControllers;
+        updatingControllers = true;
+        try
+        {
+            keyboardProfile.Items.Clear();
+            keyboardProfile.Items.AddRange(keyboardProfiles.Items.Select(profile => (object)profile.Name).ToArray());
+            keyboardProfile.SelectedIndex = keyboardProfiles.Selected;
+        }
+        finally { updatingControllers = previous; }
     }
 
     private void RefreshControllerList()
@@ -83,6 +108,7 @@ internal sealed partial class RemotePlayForm
     {
         var pad = (clientPad.SelectedItem as ControllerChoice)?.Device as KeyboardPad;
         video.SetKeyboardPad(pad);
+        if (keyboardProfileField is not null) keyboardProfileField.Visible = pad is not null;
         clientInput.Text = pad is null ? "Enviar mi mouse y teclado" : "Enviar mi mouse";
         controllerSettingsButton.Text = pad is null ? "Ajustes del mando…" : "Ajustar botones…";
         controllerSettingsButton.AccessibleName = controllerSettingsButton.Text;

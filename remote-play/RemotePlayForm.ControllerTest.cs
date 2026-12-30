@@ -131,11 +131,13 @@ internal sealed partial class RemotePlayForm
                 OpenControllerSettings();
                 return;
             }
-            using var editor = new KeyboardEditor(keyboardPad.Bindings);
+            keyboardPad.Reset();
+            using var editor = new KeyboardEditor(keyboardProfiles);
             if (editor.ShowDialog(this) != DialogResult.OK) return;
-            keyboardPad.Configure(editor.Map);
+            keyboardProfiles = editor.Result();
+            ApplyKeyboardProfiles();
             RefreshControllerHint();
-            settingsFeedback.Text = "Pulsa Guardar cambios para conservar las teclas.";
+            settingsFeedback.Text = "Pulsa Guardar cambios para conservar los perfiles de teclado.";
         };
         refreshDevices.Click += (_, _) => RefreshDetectedDevices();
         rumbleTest.Click += async (_, _) => await RunRumbleTestAsync();

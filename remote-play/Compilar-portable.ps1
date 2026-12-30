@@ -125,6 +125,10 @@ try {
 $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($hash -ine $expectedHash) { throw 'La huella del EXE instalado no coincide con la compilacion.' }
 [System.IO.File]::WriteAllText($destination + '.sha256', $hash, [System.Text.UTF8Encoding]::new($false))
+if (Test-Path -LiteralPath ($destination + '.sig') -PathType Leaf) {
+    $previousHash = if ($replaced) { (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash } else { '' }
+    Move-ObsoletePortableSignature -Signature ($destination + '.sig') -PreviousHash $previousHash -NewHash $hash -WorkRoot $workRoot
+}
 } catch {
     if ($replaced -and (Test-Path -LiteralPath $backup)) {
         [IO.File]::Copy($backup, $destination, $true)

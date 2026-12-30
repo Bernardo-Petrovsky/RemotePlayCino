@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Reflection;
@@ -89,6 +90,11 @@ internal static partial class QuicRecoveryProbe
         {
             try { await GuestResumptionAsync(); Console.WriteLine("PASS Reanudación legítima y revocación tras expulsar"); return 0; }
             catch (Exception ex) { Console.WriteLine("FAIL reanudación: " + ex); return 1; }
+        }
+        if (args is ["--connection-errors"])
+        {
+            try { await ConnectionErrorsAsync(); Console.WriteLine("PASS Causas de fallo, recuento de intentos y CSV sin datos privados"); return 0; }
+            catch (Exception ex) { Console.WriteLine("FAIL errores de conexión: " + ex); return 1; }
         }
         if (args is ["--quic-auto-csv", string directory])
         {
@@ -760,6 +766,7 @@ internal static partial class QuicRecoveryProbe
         await ConnectAsync("remote-play/9", newApproval, false, true, false);
         await ConnectAsync("remote-play/8", [], true, true, false);
         await ConnectAsync("remote-play/8", [], true, false, false);
+        await ReplaceDeadConnectionAsync(approvals, code);
 
         async Task<byte[]> ConnectAsync(string protocol, byte[] presented, bool expectPrompt, bool admit, bool kick)
         {
@@ -814,6 +821,99 @@ internal static partial class QuicRecoveryProbe
         }
     }
 
+    // The guest comes back while the host still believes that the first connection is alive.
+    private static async Task ReplaceDeadConnectionAsync(GuestResumption approvals, AccessCode code)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var slots = new SemaphoreSlim(1, 1); // A single place: coming back needs the old one released.
+        using var firstStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        using var secondStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        await using var before = await Pair.CreateAsync("remote-play/9");
+        await using var after = await Pair.CreateAsync("remote-play/9");
+        int prompts = 0, present = 0, most = 0;
+        Task Serve(Pair pair, CancellationTokenSource stop) => RemoteSession.ServeClientAsync(pair.Server, code, 1, slots, _ => { }, _ => { },
+            new HostOptions(false, false), _ => { }, (_, joined) => most = Math.Max(most, joined ? Interlocked.Increment(ref present) : Interlocked.Decrement(ref present)),
+            stop, new SharedVideoHub(), null, approvals, (_, _, _) => { prompts++; return Task.FromResult(true); });
+        Task first = Serve(before, firstStop), second = Serve(after, secondStop);
+        try
+        {
+            byte[] ticket = await LoginAsync(before, GuestResumption.EmptyTicket.ToArray());
+            var clock = Stopwatch.StartNew();
+            await LoginAsync(after, ticket);
+            Require(prompts == 1, "Se pidió aprobación otra vez al volver.");
+            Require(most == 1 && firstStop.IsCancellationRequested, "El invitado apareció dos veces.");
+            Console.WriteLine($"Relevo de una conexión muerta en {clock.ElapsedMilliseconds} ms.");
+        }
+        finally
+        {
+            await firstStop.CancelAsync();
+            await secondStop.CancelAsync();
+            await Task.WhenAll(first, second).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        async Task<byte[]> LoginAsync(Pair pair, byte[] presented)
+        {
+            var input = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, deadline.Token);
+            byte[] login = [.. "SRP1"u8, .. code.Secret, 0, 5, .. "Same!"u8, .. presented];
+            await input.WriteAsync(login, deadline.Token);
+            byte[] reply = new byte[1 + GuestResumption.TicketSize];
+            await input.ReadExactlyAsync(reply, deadline.Token);
+            Require(reply[0] == 1, "El anfitrión no admitió al invitado.");
+            return reply[1..];
+        }
+    }
+
+    private static async Task ConnectionErrorsAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(50));
+        using var certificate = RemoteSession.CreateCertificate();
+        using var other = RemoteSession.CreateCertificate();
+        AccessCode code = AccessCode.Create(certificate);
+        var incoming = new IncomingAttempts();
+        var listening = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string binding = "Esperando cliente en ";
+        string folder = Directory.CreateTempSubdirectory("rpc-errores-").FullName;
+        using var hostStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        Task host = RemoteSession.HostAsync(IPAddress.Loopback, 0, certificate, code, status =>
+        {
+            if (status.StartsWith(binding, StringComparison.Ordinal))
+                listening.TrySetResult(IPEndPoint.Parse(status[binding.Length..]).Port);
+        }, _ => { }, hostStop.Token, options: new HostOptions(false, false), incoming: incoming);
+        try
+        {
+            int port = await listening.Task.WaitAsync(deadline.Token);
+            using var silent = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            silent.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            await FailsAsync("codigo_incorrecto", port, AccessCode.Create(other));
+            await FailsAsync("codigo_incorrecto", port, code with { Secret = new byte[code.Secret.Length] });
+            await FailsAsync("sin_respuesta", ((IPEndPoint)silent.LocalEndPoint!).Port, code);
+            Require(incoming.Current is { External: 0, Local: 2, Failed: 1 }, $"Recuento inesperado: {incoming.Current}.");
+        }
+        finally
+        {
+            await hostStop.CancelAsync();
+            await host.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Directory.Delete(folder, recursive: true);
+        }
+
+        async Task FailsAsync(string expected, int port, AccessCode used)
+        {
+            Exception? failure = null;
+            try
+            {
+                await RemoteSession.ConnectAsync(IPAddress.Loopback, port, used, () => { }, frame => frame.Dispose(), () => null, deadline.Token,
+                    options: new ClientOptions(false, null, DiagnosticDirectory: folder));
+            }
+            catch (Exception ex) { failure = ex; }
+            Require(failure is not null && ConnectionHealth.Category(failure) == expected, $"Se esperaba {expected} y llegó {failure}.");
+            string file = Directory.GetFiles(folder, "quic-cliente-*.csv").Single();
+            string[] lines = File.ReadAllLines(file);
+            File.Delete(file);
+            Require(lines.Length > 1 && lines.All(line => line.Split(',').Length == 18), "La estructura del CSV no es uniforme.");
+            Require(lines[^1].Split(',')[14] == expected && !string.Join("", lines).Contains("127.0.0.1"), "El CSV no dice la causa: " + lines[^1]);
+        }
+    }
+
     private static async Task AutoQuicCsvAsync(string directory)
     {
         await TrialAsync("base", false, false);
@@ -863,7 +963,7 @@ internal static partial class QuicRecoveryProbe
                     string[] files = Directory.GetFiles(folder, "quic-cliente-*.csv");
                     Require(files.Length == 1, "El intento no creó exactamente un informe.");
                     string[] lines = File.ReadAllLines(files[0]);
-                    Require(lines.Length > 1 && lines.Skip(1).All(line => line.Split(',').Length == 14),
+                    Require(lines.Length > 1 && lines.Skip(1).All(line => line.Split(',').Length == 18),
                         "La estructura del CSV no es uniforme.");
                     Require(lines.Skip(1).Any(line =>
                     {

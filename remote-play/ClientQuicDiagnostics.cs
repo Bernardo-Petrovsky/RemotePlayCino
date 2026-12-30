@@ -74,7 +74,7 @@ internal sealed class ClientQuicDiagnostics : IDisposable
         }
     }
 
-    internal void Finish(ConnectionStage stage, string outcome)
+    internal void Finish(ConnectionStage stage, string outcome, Exception? failure = null)
     {
         try
         {
@@ -94,7 +94,7 @@ internal sealed class ClientQuicDiagnostics : IDisposable
                     ConnectionLog.Note($"Cliente · lectura de diagnóstico QUIC incompleta ({ex.GetType().Name}).");
                 }
             }
-            Save(stage, outcome);
+            Save(stage, outcome, failure);
         }
         catch (Exception ex)
         {
@@ -165,7 +165,7 @@ internal sealed class ClientQuicDiagnostics : IDisposable
         return samples[slot] ??= new Sample();
     }
 
-    private void Save(ConnectionStage stage, string outcome)
+    private void Save(ConnectionStage stage, string outcome, Exception? failure)
     {
         Directory.CreateDirectory(directory);
         string filename = $"quic-cliente-{started:yyyyMMdd-HHmmss}-{id[..8]}.csv";
@@ -174,7 +174,7 @@ internal sealed class ClientQuicDiagnostics : IDisposable
         try
         {
             using (var csv = new StreamWriter(temporary))
-                WriteSamples(csv, stage, outcome);
+                WriteSamples(csv, stage, outcome, failure);
             File.Move(temporary, path);
         }
         finally
@@ -184,9 +184,13 @@ internal sealed class ClientQuicDiagnostics : IDisposable
         ConnectionLog.Note($"Cliente · diagnóstico QUIC guardado en DiagnosticoQUIC/{filename}.");
     }
 
-    private void WriteSamples(TextWriter csv, ConnectionStage stage, string outcome)
+    private void WriteSamples(TextWriter csv, ConnectionStage stage, string outcome, Exception? failure)
     {
-        csv.WriteLine("utc_inicio,segundo,resultado,etapa,etw,eventos_etw_perdidos,rtt_red_ms,rtt_quic_ms,marcados_perdidos,sondeos_reenvio,paquetes_enviados_total,perdidas_sospechadas_total,perdidas_espurias_total,paquetes_recibidos_total");
+        // Fixed words and numbers only: an exception message may carry an address.
+        string reason = failure is null ? "" : ConnectionHealth.Category(failure);
+        var (network, code) = ConnectionHealth.Network(failure);
+        string cause = string.Create(Invariant, $"{reason},{(long)(DateTime.UtcNow - started).TotalMilliseconds},{network},{code}");
+        csv.WriteLine("utc_inicio,segundo,resultado,etapa,etw,eventos_etw_perdidos,rtt_red_ms,rtt_quic_ms,marcados_perdidos,sondeos_reenvio,paquetes_enviados_total,perdidas_sospechadas_total,perdidas_espurias_total,paquetes_recibidos_total,motivo,duracion_ms,error_red,codigo_quic");
         bool wroteSample = false;
         for (long second = Math.Max(0, latestSecond - HistorySeconds + 1); second <= latestSecond; second++)
         {
@@ -194,11 +198,11 @@ internal sealed class ClientQuicDiagnostics : IDisposable
             if (seconds[slot] != second || samples[slot] is not { } item)
                 continue;
             double? rtt = item.Pings == 0 ? null : item.RttSum / item.Pings;
-            csv.WriteLine(string.Create(Invariant, $"{started:O},{second},{outcome},{stage},{capture},{eventsLost},{Number(rtt)},{Number(item.RttMicros / 1000.0)},{EtwCount(item.Loss)},{EtwCount(item.Probes)},{item.Sent},{item.Suspected},{item.Spurious},{item.Received}"));
+            csv.WriteLine(string.Create(Invariant, $"{started:O},{second},{outcome},{stage},{capture},{eventsLost},{Number(rtt)},{Number(item.RttMicros / 1000.0)},{EtwCount(item.Loss)},{EtwCount(item.Probes)},{item.Sent},{item.Suspected},{item.Spurious},{item.Received},{cause}"));
             wroteSample = true;
         }
         if (!wroteSample)
-            csv.WriteLine(string.Create(Invariant, $"{started:O},,{outcome},{stage},{capture},{eventsLost},,,,,,,,"));
+            csv.WriteLine(string.Create(Invariant, $"{started:O},,{outcome},{stage},{capture},{eventsLost},,,,,,,,,{cause}"));
     }
 
     private static string? Number(double? value) => value?.ToString("0.000", Invariant);

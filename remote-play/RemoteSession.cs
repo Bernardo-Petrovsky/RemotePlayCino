@@ -32,7 +32,10 @@ internal sealed record AccessCode(byte[] Fingerprint, byte[] Secret)
 }
 
 internal enum ConnectionStage { Connecting, SendingRequest, AwaitingApproval, StartingVideo, Streaming }
-internal sealed class GuestAccessRejectedException(string message) : IOException(message);
+internal sealed class GuestAccessRejectedException(string message, bool kicked = false) : IOException(message)
+{
+    internal bool Kicked { get; } = kicked;
+}
 
 internal static class RemoteSession
 {
@@ -95,7 +98,7 @@ internal static class RemoteSession
     internal static async Task HostAsync(IPAddress address, int port, X509Certificate2 cert, AccessCode code,
         Action<string> status, Action<string> padStatus, CancellationToken stop, Action<string>? videoStatus = null,
         HostOptions options = default, Action<string>? extrasStatus = null, Action<GuestSession, bool>? guests = null,
-        Func<string, string, CancellationToken, Task<bool>>? approve = null)
+        Func<string, string, CancellationToken, Task<bool>>? approve = null, IncomingAttempts? incoming = null)
     {
         ValidatePort(port);
         CheckQuic();
@@ -107,19 +110,26 @@ internal static class RemoteSession
             ListenEndPoint = new IPEndPoint(address, port),
             ListenBacklog = GuestSession.Limit * 2,
             ApplicationProtocols = ApplicationProtocols,
-            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
+            ConnectionOptionsCallback = (arriving, _, _) =>
             {
-                DefaultCloseErrorCode = 0,
-                DefaultStreamErrorCode = 0,
-                MaxInboundBidirectionalStreams = 2,
-                MaxInboundUnidirectionalStreams = 0,
-                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                // The first proof that packets get this far, even if the guest never completes the connection.
+                IPAddress origin = arriving.RemoteEndPoint.Address;
+                if (incoming?.Arrived(origin) == true)
+                    ConnectionLog.Note($"Anfitrión · primer intento de conexión recibido desde {(NetworkCheck.NonPublic(origin) ? "la red local" : "Internet")}.");
+                return ValueTask.FromResult(new QuicServerConnectionOptions
                 {
-                    ServerCertificateContext = certificate,
-                    ApplicationProtocols = ApplicationProtocols,
-                    EnabledSslProtocols = SslProtocols.Tls13
-                }
-            })
+                    DefaultCloseErrorCode = 0,
+                    DefaultStreamErrorCode = 0,
+                    MaxInboundBidirectionalStreams = 2,
+                    MaxInboundUnidirectionalStreams = 0,
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                    {
+                        ServerCertificateContext = certificate,
+                        ApplicationProtocols = ApplicationProtocols,
+                        EnabledSslProtocols = SslProtocols.Tls13
+                    }
+                });
+            }
         }, stop);
         status($"Esperando cliente en {listener.LocalEndPoint}");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -140,6 +150,8 @@ internal static class RemoteSession
                 {
                     ConnectionLog.Write("Anfitrión", "Conexión segura entrante", ex);
                     Trace.Note($"Conexión entrante rechazada. {ex.Message}");
+                    incoming?.HandshakeFailed();
+                    status("Alguien llegó hasta este PC, pero no completó la conexión segura. Suele ser un código antiguo: envía el actual.");
                     continue;
                 }
                 sessions.RemoveAll(session => session.IsCompleted);
@@ -227,7 +239,11 @@ internal static class RemoteSession
         {
             var provided = new byte[GuestResumption.TicketSize];
             await input.ReadExactlyAsync(provided, handshake.Token);
-            resumedPermissions = resumption.Take(provided);
+            // The guest may be back before this PC notices that the old connection is dead. Replacing it avoids a
+            // second approval and a duplicated controller.
+            handshake.CancelAfter(Timeout.InfiniteTimeSpan);
+            resumedPermissions = await resumption.ReclaimAsync(provided, stop);
+            handshake.CancelAfter(TimeSpan.FromSeconds(5));
         }
         bool approvalPrompted = false;
         if (approve is not null && resumedPermissions is null && (options.Live is null || initialOptions.RequireApproval))
@@ -259,7 +275,9 @@ internal static class RemoteSession
         }
         initialOptions = options.Live?.Current.Options ?? options;
         var defaults = GuestDevices.Pad | (initialOptions.Input ? GuestDevices.Desktop : GuestDevices.None);
-        byte[]? ticket = canResume && (approvalPrompted || resumedPermissions.HasValue) ? GuestResumption.Issue() : null;
+        // Every guest can replace its own dead connection. Only an approved one may skip the next approval.
+        byte[]? ticket = canResume ? GuestResumption.Issue() : null;
+        bool approved = approvalPrompted || resumedPermissions.HasValue;
         var guest = new GuestSession(name.Length == 0 ? $"Invitado {id}" : name,
             client.RemoteEndPoint.ToString() ?? "", resumedPermissions is { } restored ? defaults & restored : defaults,
             (flags & SessionFlags.Input) != 0, managed, session,
@@ -278,7 +296,8 @@ internal static class RemoteSession
         try
         {
             options.Live?.Register(guest, preservePermissions: resumedPermissions.HasValue);
-            byte[] reply = canResume ? [1, .. (ticket is null ? GuestResumption.EmptyTicket : ticket)] : [1];
+            byte[] reply = ticket is null ? [1] : [1, .. ticket];
+            if (ticket is not null) resumption.Track(ticket, guest);
             await input.WriteAsync(reply, completeWrites: !lowLatency, handshake.Token);
             if (localLimit is not null)
             {
@@ -339,11 +358,12 @@ internal static class RemoteSession
             await guest.Finish().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (announced)
             {
-                if (ticket is not null)
+                if (ticket is not null && approved)
                     resumption.Remember(ticket, guest);
                 guests?.Invoke(guest, false);
             }
             int previous = slots.Release();
+            if (ticket is not null) resumption.Ended(ticket);
             if ((options.Live?.Current.Options.LockOnDisconnect ?? options.LockOnDisconnect) && announced &&
                 previous == GuestSession.Limit - 1 && !stop.IsCancellationRequested)
             {
@@ -477,6 +497,7 @@ internal static class RemoteSession
             }};
         }
         string outcome = "interrumpida";
+        Exception? failure = null;
         try
         {
             await ConnectCoreAsync(host, port, code, connected, onFrame, pollPad, stop, videoStatus,
@@ -495,26 +516,30 @@ internal static class RemoteSession
                 ConnectionStage.StartingVideo => "El acceso fue autorizado, pero no llegó el video del anfitrión a tiempo.",
                 _ => "La transmisión dejó de responder después de conectar."
             };
-            throw new TimeoutException(message, ex);
+            failure = new TimeoutException(message, ex);
+            throw failure;
         }
         catch (QuicException ex) when (!stop.IsCancellationRequested && ex.ApplicationErrorCode == GuestKicked)
         {
             ConnectionLog.Write("Cliente", "Expulsado por el anfitrión", ex);
-            throw new GuestAccessRejectedException("El anfitrión te expulsó de la sesión.");
+            failure = new GuestAccessRejectedException("El anfitrión te expulsó de la sesión.", kicked: true);
+            throw failure;
         }
         catch (QuicException ex) when (!stop.IsCancellationRequested && ex.QuicError == QuicError.StreamAborted)
         {
+            failure = ex;
             ConnectionLog.Write("Cliente", ((ConnectionStage)Volatile.Read(ref stage)).ToString(), ex);
             throw new IOException($"El anfitrión cerró un canal de la sesión (código {ex.ApplicationErrorCode}). Revisa el motivo en el anfitrión.", ex);
         }
         catch (Exception ex) when (!stop.IsCancellationRequested)
         {
+            failure = ex;
             ConnectionLog.Write("Cliente", ((ConnectionStage)Volatile.Read(ref stage)).ToString(), ex);
             throw;
         }
         finally
         {
-            diagnostic?.Finish((ConnectionStage)Volatile.Read(ref stage), stop.IsCancellationRequested ? "desconectada" : outcome);
+            diagnostic?.Finish((ConnectionStage)Volatile.Read(ref stage), stop.IsCancellationRequested ? "desconectada" : outcome, failure);
         }
     }
 
@@ -527,23 +552,36 @@ internal static class RemoteSession
         progress(ConnectionStage.Connecting);
         using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stop);
         handshake.CancelAfter(TimeSpan.FromSeconds(8));
-        QuicConnection client = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        bool codeRejected = false;
+        QuicConnection client;
+        try
         {
-            RemoteEndPoint = new IPEndPoint(host, port),
-            DefaultCloseErrorCode = 0,
-            DefaultStreamErrorCode = 0,
-            MaxInboundBidirectionalStreams = 0,
-            MaxInboundUnidirectionalStreams = 2,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            client = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
             {
-                TargetHost = "RemotePlay",
-                ApplicationProtocols = ApplicationProtocols,
-                EnabledSslProtocols = SslProtocols.Tls13,
-                RemoteCertificateValidationCallback = (_, certificate, _, _) =>
-                    certificate is not null && CryptographicOperations.FixedTimeEquals(
-                        certificate.GetCertHash(HashAlgorithmName.SHA256), code.Fingerprint)
-            }
-        }, handshake.Token);
+                RemoteEndPoint = new IPEndPoint(host, port),
+                DefaultCloseErrorCode = 0,
+                DefaultStreamErrorCode = 0,
+                MaxInboundBidirectionalStreams = 0,
+                MaxInboundUnidirectionalStreams = 2,
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions
+                {
+                    TargetHost = "RemotePlay",
+                    ApplicationProtocols = ApplicationProtocols,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+                    {
+                        bool matches = certificate is not null && CryptographicOperations.FixedTimeEquals(
+                            certificate.GetCertHash(HashAlgorithmName.SHA256), code.Fingerprint);
+                        Volatile.Write(ref codeRejected, !matches);
+                        return matches;
+                    }
+                }
+            }, handshake.Token);
+        }
+        catch (AuthenticationException ex) when (!Volatile.Read(ref codeRejected))
+        {
+            throw new SecureHandshakeException("No se pudo crear una conexión segura con el anfitrión.", ex);
+        }
         QuicStream input = null!;
         bool failed = false;
         try
@@ -580,9 +618,9 @@ internal static class RemoteSession
             progress(ConnectionStage.AwaitingApproval);
             await input.ReadExactlyAsync(reply, handshake.Token);
             if (reply[0] == 3)
-                throw new GuestAccessRejectedException("El anfitrión no admitió tu conexión.");
+                throw new GuestAccessRejectedException("El anfitrión no admitió tu conexión: la rechazó o no respondió en 30 segundos.");
             if (reply[0] == 2)
-                throw new IOException("La sesión del anfitrión alcanzó el límite de invitados.");
+                throw new HostFullException("La sesión del anfitrión alcanzó el límite de invitados.");
             if (reply[0] != 1)
                 throw new AuthenticationException("El anfitrión rechazó el código de acceso.");
             if (canResume)
@@ -869,6 +907,7 @@ internal static class RemoteSession
         bool driverFailed = false;
         long retryAt = 0;
         var silence = Stopwatch.StartNew();
+        var inputGaps = new InputGapStats();
         var guard = new PadSilenceGuard();
         guard.Report(Stopwatch.GetTimestamp());
         int publishedSlot = -1;
@@ -887,6 +926,7 @@ internal static class RemoteSession
                 await stream.ReadExactlyAsync(packet, deadline.Token);
                 TimeSpan gap = silence.Elapsed;
                 silence.Restart();
+                inputGaps.Report(gap);
                 received++;
                 if (gap > TimeSpan.FromMilliseconds(400))
                     Trace.Note($"Entrada del invitado: hueco de {gap.TotalMilliseconds:0} ms (paquete {received}).");
@@ -943,6 +983,7 @@ internal static class RemoteSession
         }
         catch (OperationCanceledException ex) when (!stop.IsCancellationRequested)
         {
+            ConnectionLog.Note(inputGaps.Summary(received, silence.Elapsed));
             Trace.Note($"Entrada del invitado: sin datos tras {received} paquetes; silencio de {silence.Elapsed.TotalMilliseconds:0} ms.");
             throw new TimeoutException($"No llegaron datos de entrada del invitado durante {InputSilenceLimit.TotalSeconds:0} segundos.", ex);
         }

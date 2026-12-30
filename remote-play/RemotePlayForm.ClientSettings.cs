@@ -50,6 +50,7 @@ internal sealed partial class RemotePlayForm
         {
             await StopClientAsync(stop);
             await previous;
+            initialRetries = 0;
             if (!closing) clientTask = StartClientAsync();
         }
         finally

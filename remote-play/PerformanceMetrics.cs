@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace RemotePlay;
 
@@ -82,8 +83,9 @@ internal sealed class DiagnosticHistory
         samples.Enqueue(sample);
     }
 
-    internal string Export(Version version) => JsonSerializer.Serialize(new ExportData(1,
-        version.ToString(), samples.ToArray()), JsonOptions);
+    internal string Export(Version version, object? connection = null) => JsonSerializer.Serialize(new ExportData(
+        connection is null ? 1 : 2, version.ToString(), samples.ToArray(), connection), JsonOptions);
 
-    private sealed record ExportData(int Schema, string AppVersion, PerformanceMetrics.Sample[] Samples);
+    private sealed record ExportData(int Schema, string AppVersion, PerformanceMetrics.Sample[] Samples,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object? Connection);
 }

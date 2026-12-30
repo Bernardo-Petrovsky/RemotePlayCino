@@ -1,4 +1,6 @@
-# RemotePlayCino 0.16.3.2 para Windows x64
+# RemotePlayCino 0.17.0 para Windows x64
+
+Consulta las [novedades de conexión y perfiles de teclado](../docs/release-0.17.0.md).
 
 El invitado puede elegir **Teclado como mando** y cambiar las 24 asignaciones en **Ajustar botones…**. Consulta la [guía y las teclas iniciales](../docs/release-0.16.3.2.md).
 

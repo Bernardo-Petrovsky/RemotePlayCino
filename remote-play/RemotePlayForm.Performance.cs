@@ -10,6 +10,10 @@ internal sealed partial class RemotePlayForm
     private readonly Label performancePauses = new() { AutoSize = true };
     private readonly Label diagnosticExportStatus = new() { AutoSize = true };
     private readonly Button exportDiagnostics = new() { Text = "Exportar diagnóstico", AutoSize = true, Enabled = false };
+    // Shown to the guest only after a failure, next to the reason.
+    private readonly Button exportClientDiagnostics = new() { Text = "Exportar diagnóstico", Visible = false };
+    private readonly Label clientExportStatus = new() { AutoSize = true, Visible = false };
+    private readonly ConnectionHistory connectionHistory = new();
 
     private Control BuildPerformanceCard()
     {
@@ -18,11 +22,12 @@ internal sealed partial class RemotePlayForm
         card.Controls.Add(StatusLine(performanceRates, card, TextColor));
         card.Controls.Add(StatusLine(performanceConnection, card, TextColor));
         card.Controls.Add(StatusLine(performancePauses, card, Muted));
-        card.Controls.Add(Note("El informe incluye hasta 300 muestras recientes. Solo exporta métricas, sin IP, códigos, nombres, rutas ni registros originales.", card));
+        card.Controls.Add(Note("El informe incluye hasta 300 muestras recientes, los últimos intentos de conexión y el resultado de «Comprobar conexión». No lleva IP, códigos, nombres, rutas ni registros originales.", card));
         StyleButton(exportDiagnostics);
         exportDiagnostics.Width = 190;
         exportDiagnostics.Margin = new Padding(0, 4, 0, 0);
-        exportDiagnostics.Click += async (_, _) => await ExportDiagnosticsAsync();
+        exportDiagnostics.Click += async (_, _) => await ExportDiagnosticsAsync(diagnosticExportStatus);
+        exportClientDiagnostics.Click += async (_, _) => await ExportDiagnosticsAsync(clientExportStatus);
         card.Controls.Add(exportDiagnostics);
         card.Controls.Add(StatusLine(diagnosticExportStatus, card, TextColor));
         return card;
@@ -60,7 +65,7 @@ internal sealed partial class RemotePlayForm
             $"Avisos · Captura {sample.CaptureGaps} · Envío {sample.SendStalls} · Recepción {sample.ReceiveStalls} · Entrada del decodificador {sample.DecoderInputStalls} · Reinicios {sample.VideoRestarts}");
     }
 
-    private async Task ExportDiagnosticsAsync()
+    private async Task ExportDiagnosticsAsync(Label result)
     {
         using var dialog = new SaveFileDialog
         {
@@ -72,15 +77,17 @@ internal sealed partial class RemotePlayForm
             OverwritePrompt = true
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        string json = diagnosticHistory.Export(Updater.Current);
+        if (incomingAttempts is { } incoming) connectionHistory.Incoming = incoming.Current;
+        string json = diagnosticHistory.Export(Updater.Current, connectionHistory.Build());
+        result.Visible = true;
         try
         {
             await File.WriteAllTextAsync(dialog.FileName, json, CancellationToken.None);
-            diagnosticExportStatus.Text = "Diagnóstico guardado.";
+            result.Text = "Diagnóstico guardado.";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            diagnosticExportStatus.Text = "No se pudo guardar el informe. Elige otra ubicación.";
+            result.Text = "No se pudo guardar el informe. Elige otra ubicación.";
         }
     }
 

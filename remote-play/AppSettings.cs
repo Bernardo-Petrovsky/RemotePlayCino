@@ -33,6 +33,8 @@ internal sealed record AppSettings
     public int? ClientDecoder { get; init; }
     public int? ClientPad { get; init; }
     public Dictionary<int,int>? ClientKeyboardMap { get; init; }
+    public List<KeyboardProfile>? ClientKeyboardProfiles { get; init; }
+    public string? ClientKeyboardProfile { get; init; }
     public string? ClientControllerKey { get; init; }
     public string? ClientControllerName { get; init; }
     public bool ClientNintendoLetters { get; init; }

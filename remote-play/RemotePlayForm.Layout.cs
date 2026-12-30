@@ -309,20 +309,20 @@ internal sealed partial class RemotePlayForm
         };
         card.Controls.Add(Heading("Compartir pantalla"));
         // Each value has its copy button on the same line, so the card reads as three short rows.
-        var copyIp = new Button { Text = "Copiar", Width = 76, AccessibleName = "Copiar IP local" };
+        var copyIp = new Button { Text = "Copiar LAN", Width = 98, AccessibleName = "Copiar IP local" };
         copyIp.Click += (_, _) => CopyHostAddress();
         StyleInput(hostAddress, "IP local del anfitrión");
-        card.Controls.Add(FieldRow(Field("IP local del anfitrión", FieldRow(hostAddress, InlineActions(copyIp), 76)),
+        card.Controls.Add(FieldRow(Field("IP local del anfitrión", FieldRow(hostAddress, InlineActions(copyIp), 98)),
             Field("Puerto", hostPort), 100));
-        copyPublicAddress.Text = "Copiar";
-        copyPublicAddress.Width = 76;
+        copyPublicAddress.Text = "Copiar Internet";
+        copyPublicAddress.Width = 128;
         copyPublicAddress.AccessibleName = "Copiar IP para Internet";
         refreshPublicAddress.Text = "Actualizar";
         refreshPublicAddress.Width = 96;
         refreshPublicAddress.AccessibleName = "Actualizar IP para Internet";
         StyleInput(publicAddress, "IP para invitados por Internet");
         card.Controls.Add(Field("IP para invitados por Internet",
-            FieldRow(publicAddress, InlineActions(copyPublicAddress, refreshPublicAddress), 178)));
+            FieldRow(publicAddress, InlineActions(copyPublicAddress, refreshPublicAddress), 230)));
         copy.Width = 76;
         revealCode.Width = 82;
         StyleInput(hostCode, "Código de acceso");
@@ -335,10 +335,12 @@ internal sealed partial class RemotePlayForm
         hostButton.Margin = new Padding(0, 10, 0, 10);
         card.Controls.Add(hostButton);
         card.Controls.Add(StatusLine(hostStatus, card, TextColor));
+        card.Controls.Add(StatusLine(addressWarning, card, Accent));
         card.Controls.Add(StatusLine(hostPad, card, Muted));
         card.Controls.Add(StatusLine(hostVideo, card, Muted));
         card.Controls.Add(StatusLine(hostExtras, card, Muted));
         column.Controls.Add(card);
+        column.Controls.Add(BuildConnectionCheckCard());
 
         var stream = HostCard();
         stream.Controls.Add(Heading("Imagen y sonido"));
@@ -459,6 +461,11 @@ internal sealed partial class RemotePlayForm
         clientButton.Margin = new Padding(0, 2, 0, 6);
         connection.Controls.Add(clientButton);
         connection.Controls.Add(StatusLine(clientStatus, connection, TextColor));
+        StyleButton(exportClientDiagnostics);
+        exportClientDiagnostics.Dock = DockStyle.Top;
+        exportClientDiagnostics.Margin = new Padding(0, 10, 0, 0);
+        connection.Controls.Add(exportClientDiagnostics);
+        connection.Controls.Add(StatusLine(clientExportStatus, connection, Muted));
         connection.Controls.Add(ClientDivider());
         connection.Controls.Add(Heading("Visor de la sesión"));
         connection.Controls.Add(StatusLine(clientVideo, connection, TextColor));
@@ -501,6 +508,9 @@ internal sealed partial class RemotePlayForm
         devices.Controls.Add(Heading("Mando, mouse y teclado"));
         devices.Controls.Add(Field("Mando local", clientPad));
         devices.Controls.Add(Option(nintendoLetters));
+        keyboardProfileField = Field("Perfil de teclado", keyboardProfile);
+        keyboardProfileField.Visible = false;
+        devices.Controls.Add(keyboardProfileField);
         devices.Controls.Add(StatusLine(controllerHint, devices, Muted));
         StyleButton(controllerSettingsButton);
         controllerSettingsButton.Margin = new Padding(0, 6, 0, 4);

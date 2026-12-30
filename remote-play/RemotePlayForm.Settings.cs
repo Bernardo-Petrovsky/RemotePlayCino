@@ -42,6 +42,8 @@ internal sealed partial class RemotePlayForm
             ClientControllerKey = controllerKey ?? "",
             ClientControllerName = controllerName,
             ClientKeyboardMap = keyboardPad.Bindings.Export(),
+            ClientKeyboardProfiles = [.. keyboardProfiles.Items],
+            ClientKeyboardProfile = keyboardProfiles.Active.Name,
             ClientNintendoLetters = nintendoLetters.Checked,
             ClientDeadZoneLeft = deadLeft.Value,
             ClientDeadZoneRight = deadRight.Value,
@@ -56,6 +58,8 @@ internal sealed partial class RemotePlayForm
         {
             settings.Save(settingsPath);
             settingsFeedback.Text = "Cambios guardados";
+            savedHostAddress = settings.HostAddress;
+            RefreshAddressWarning();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -66,6 +70,7 @@ internal sealed partial class RemotePlayForm
 
     private void RestoreSettings(AppSettings settings)
     {
+        savedHostAddress = settings.HostAddress;
         Select(hostAddress, hostAddress.Items.Cast<BindAddress>().ToList()
             .FindIndex(item => item.Address.ToString() == settings.HostAddress));
         SetPort(hostPort, settings.HostPort);

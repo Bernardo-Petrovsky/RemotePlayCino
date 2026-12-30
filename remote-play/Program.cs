@@ -88,6 +88,7 @@ internal sealed partial class RemotePlayForm : Form
     private CancellationTokenSource? clientStop;
     private const int MaxReconnects = RecoveryPolicy.Limit;
     private int reconnectAttempts;
+    private int initialRetries;
     private CancellationTokenSource? reconnectDelay;
     private bool reconnectPending => reconnectDelay is not null;
     private GuestResumeState resumeState = new();
@@ -178,7 +179,7 @@ internal sealed partial class RemotePlayForm : Form
             }
             else
             {
-                reconnectAttempts = 0;
+                reconnectAttempts = initialRetries = 0;
                 resumeState = new GuestResumeState();
                 clientTask = StartClientAsync();
             }
@@ -203,6 +204,7 @@ internal sealed partial class RemotePlayForm : Form
         ConfigurePriorities();
         InitializeLiveSettings();
         InitializeClientSettings();
+        WatchNetwork();
         updateUi.Tick += (_, _) => RefreshStatus();
         updateUi.Start();
     }
@@ -286,7 +288,7 @@ internal sealed partial class RemotePlayForm : Form
         try
         {
             Clipboard.SetDataObject(bind.Address.ToString(), copy: true, retryTimes: 5, retryDelay: 60);
-            copyFeedback.Text = bind.Address.Equals(IPAddress.Loopback) ? "Copiada · solo este equipo" : "IP copiada";
+            copyFeedback.Text = bind.Address.Equals(IPAddress.Loopback) ? "Copiada · solo este equipo" : "IP local copiada · para otra red usa Copiar Internet";
         }
         catch (ExternalException) { copyFeedback.Text = "Portapapeles ocupado. Reintenta."; }
         copyFeedback.Visible = true;
@@ -315,6 +317,9 @@ internal sealed partial class RemotePlayForm : Form
         hostPort.Increment = 0;
         RefreshAudioControls();
         hostButton.Text = "Dejar de compartir";
+        sharedAddress = bind.Address;
+        var incoming = incomingAttempts = new IncomingAttempts();
+        RefreshAddressWarning();
         hostStatus.Text = "Preparando sesión…";
         try
         {
@@ -332,7 +337,7 @@ internal sealed partial class RemotePlayForm : Form
                 {
                     if (ReferenceEquals(hostStop, stop))
                         SetGuest(guest, connected);
-                }), approve), stop.Token);
+                }), approve, incoming), stop.Token);
         }
         catch (Exception) when (stop.IsCancellationRequested)
         {
@@ -345,6 +350,7 @@ internal sealed partial class RemotePlayForm : Form
         finally
         {
             hostStop = null;
+            sharedAddress = null;
             hostMousePriority = null;
             liveHostSettings = null;
             applyHostChanges.Enabled = false;
@@ -366,6 +372,8 @@ internal sealed partial class RemotePlayForm : Form
             hostPad.Text = "Sin mando remoto";
             hostVideo.Text = "";
             hostExtras.Text = "";
+            RefreshAddresses();
+            RefreshAddressWarning();
         }
     }
 
@@ -432,6 +440,14 @@ internal sealed partial class RemotePlayForm : Form
         bool lostConnection = automatic;
         bool retry = false;
         long connectedAt = 0;
+        bool firstTry = false;
+        Exception? failure = null;
+        int stageReached = (int)ConnectionStage.Connecting;
+        DateTime startedUtc = DateTime.UtcNow;
+        long startedAt = Environment.TickCount64;
+        // Ends only this connection, so the session comes back by itself. The Disconnect button cancels stop instead.
+        using var link = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        clientLink = link;
         var recovery = new RecoveryPolicy();
         video.CaptureInput = false;
         activeClientProfile = ReadClientProfile();
@@ -452,11 +468,13 @@ internal sealed partial class RemotePlayForm : Form
                 if (address is null)
                     throw new IOException("El anfitrión no tiene una dirección IPv4.");
             }
+            clientRoute = RouteTo(address, port);
             await Task.Run(() => RemoteSession.ConnectAsync(address, port, code,
                 () => Post(() =>
                 {
                     if (!ReferenceEquals(clientStop, stop)) return;
                     clientConnected = true;
+                    exportClientDiagnostics.Visible = clientExportStatus.Visible = false;
                     if (connectedAt == 0)
                     {
                         connectedAt = Environment.TickCount64;
@@ -470,21 +488,25 @@ internal sealed partial class RemotePlayForm : Form
                 {
                     recovery.Frame(Environment.TickCount64);
                     QueueFrame(frame);
-                }, () => controllers?.Poll(), stop.Token,
+                }, () => controllers?.Poll(), link.Token,
                 codec => Post(() => clientCodec = codec), options,
                 text => Post(() => clientExtras.Text = text),
-                stage => Post(() =>
+                stage =>
                 {
-                    if (!ReferenceEquals(clientStop, stop) || stage == ConnectionStage.Streaming)
-                        return;
-                    clientStatus.Text = stage switch
+                    Volatile.Write(ref stageReached, (int)stage);
+                    Post(() =>
                     {
-                        ConnectionStage.Connecting => "Contactando con el anfitrión por UDP…",
-                        ConnectionStage.SendingRequest => "Enviando solicitud de acceso…",
-                        ConnectionStage.AwaitingApproval => "Esperando que el anfitrión pulse Admitir (30 segundos)…",
-                        _ => "Acceso autorizado. Esperando video…"
-                    };
-                })), stop.Token);
+                        if (!ReferenceEquals(clientStop, stop) || stage == ConnectionStage.Streaming)
+                            return;
+                        clientStatus.Text = stage switch
+                        {
+                            ConnectionStage.Connecting => "Contactando con el anfitrión por UDP…",
+                            ConnectionStage.SendingRequest => "Enviando solicitud de acceso…",
+                            ConnectionStage.AwaitingApproval => "Esperando que el anfitrión pulse Admitir (30 segundos)…",
+                            _ => "Acceso autorizado. Esperando video…"
+                        };
+                    });
+                }), link.Token);
             lostConnection |= clientConnected;
             clientStatus.Text = stop.IsCancellationRequested ? "Desconectado" : "Terminó el video del anfitrión";
         }
@@ -492,40 +514,50 @@ internal sealed partial class RemotePlayForm : Form
         {
             clientStatus.Text = "Desconectado";
         }
-        catch (AuthenticationException)
+        catch (Exception ex) when (ex is AuthenticationException or GuestAccessRejectedException)
         {
+            // The host answered no. Trying again by itself would only insist.
+            failure = ex;
             lostConnection = false;
-            clientStatus.Text = "El código no coincide con el anfitrión";
-        }
-        catch (GuestAccessRejectedException ex)
-        {
-            lostConnection = false;
-            clientStatus.Text = ex.Message;
+            clientStatus.Text = ConnectionHealth.Message(ex, (ConnectionStage)Volatile.Read(ref stageReached), port);
         }
         catch (Exception ex)
         {
+            failure = ex;
             ConnectionLog.Note(RecoveryPolicy.Describe(ex, connectedAt == 0 ? 0 : Environment.TickCount64 - connectedAt));
-            clientStatus.Text = ex is OperationCanceledException ? "Se agotó el tiempo de espera" : ex.Message;
+            clientStatus.Text = ConnectionHealth.Message(ex, (ConnectionStage)Volatile.Read(ref stageReached), port, address);
             lostConnection |= clientConnected;
         }
         finally
         {
             if (recovery.Stable)
                 reconnectAttempts = 0;
+            var lastStage = (ConnectionStage)Volatile.Read(ref stageReached);
+            string result = stop.IsCancellationRequested ? "desconectada" : link.IsCancellationRequested ? "cambio_de_red"
+                : failure is null ? "finalizada" : ConnectionHealth.Category(failure);
+            connectionHistory.Add(startedUtc, automatic, lastStage, result, Environment.TickCount64 - startedAt, failure);
+            exportDiagnostics.Enabled = true;
+            exportClientDiagnostics.Visible = !stop.IsCancellationRequested && failure is not null;
+            clientExportStatus.Visible = false;
             retry = RecoveryPolicy.CanRetry(lostConnection, stop.IsCancellationRequested, closing, reconnectAttempts);
+            firstTry = !retry && !lostConnection && failure is not null && !stop.IsCancellationRequested && !closing &&
+                ConnectionHealth.RetryInitial(failure, lastStage, initialRetries);
             if (lostConnection && !retry && !closing && !stop.IsCancellationRequested)
             {
                 clientStatus.Text = "No se pudo recuperar la conexión. Pulsa Conectar para volver a intentarlo.";
                 ConnectionLog.Note("Cliente · se agotaron los reintentos de conexión.");
             }
+            retry |= firstTry;
             clientStop = null;
+            clientLink = null;
+            clientRoute = null;
             clientConnected = false;
             liveDesktopPermissions = false;
             hostDesktopPermissions = GuestDevices.None;
             if (!retry) CloseViewer();
             Interlocked.Exchange(ref pendingFrame, null)?.Dispose();
             video.SetFrame(null);
-            video.SetPlaceholder(retry ? "Conexión interrumpida. Reconectando…" : "Conecta con el anfitrión para ver su pantalla");
+            video.SetPlaceholder(retry && !firstTry ? "Conexión interrumpida. Reconectando…" : "Conecta con el anfitrión para ver su pantalla");
             clientCodec = "";
             Volatile.Write(ref networkSample, null);
             Volatile.Write(ref outboundPerformance, null);
@@ -545,8 +577,10 @@ internal sealed partial class RemotePlayForm : Form
         if (!retry) return;
         using var delay = new CancellationTokenSource();
         reconnectDelay = delay;
-        reconnectAttempts++;
-        string message = $"Conexión perdida. Reconectando ({reconnectAttempts}/{MaxReconnects})…";
+        int attempt = firstTry ? ++initialRetries : ++reconnectAttempts;
+        string message = firstTry
+            ? $"El anfitrión no responde. Nuevo intento ({attempt}/{ConnectionHealth.InitialRetries})…"
+            : $"Conexión perdida. Reconectando ({attempt}/{MaxReconnects})…";
         ConnectionLog.Note($"Cliente · {message}");
         clientButton.Text = "Cancelar";
         clientStatus.Text = message;
@@ -554,11 +588,11 @@ internal sealed partial class RemotePlayForm : Form
         SetClientConnectionFields(readOnly: true);
         try
         {
-            await Task.Delay(RecoveryPolicy.Delay(reconnectAttempts), delay.Token);
+            await WaitToReconnectAsync(RecoveryPolicy.Delay(attempt), delay.Token);
             if (!closing && ReferenceEquals(reconnectDelay, delay))
             {
                 reconnectDelay = null;
-                clientTask = StartClientAsync(automatic: true);
+                clientTask = StartClientAsync(automatic: !firstTry);
             }
         }
         catch (OperationCanceledException) when (delay.IsCancellationRequested) { /* The guest stopped reconnecting. */ }

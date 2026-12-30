@@ -48,7 +48,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Video diagnostic tests failed.' }
           dotnet run --project tests/RemotePlayCino.QuicRecovery/QuicRecovery.csproj -c Release "-p:DependenciesDirectory=$PWD/build/ci/dependencies"
           if ($LASTEXITCODE -ne 0) { throw 'QUIC recovery tests failed.' }
-          foreach ($scenario in @('--guest-resumption','--input-recovery')) {
+          foreach ($scenario in @('--guest-resumption','--input-recovery','--connection-errors','--guest-performance')) {
             dotnet run --no-build --project tests/RemotePlayCino.QuicRecovery/QuicRecovery.csproj -c Release "-p:DependenciesDirectory=$PWD/build/ci/dependencies" -- $scenario
             if ($LASTEXITCODE -ne 0) { throw "QUIC session scenario failed: $scenario" }
           }

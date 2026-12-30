@@ -139,6 +139,18 @@ internal sealed class GuestSession(string name, string endpoint, GuestDevices de
         finally { await cancellation.CancelAsync().ConfigureAwait(false); }
     }
 
+    // The same guest came back on another connection. Ends this one without withdrawing its approval.
+    internal async Task ReplaceAsync()
+    {
+        lock (Gate)
+        {
+            if (Closing) return;
+            Revoked?.Invoke(Permissions);
+        }
+        try { await cancellation.CancelAsync().ConfigureAwait(false); }
+        catch (ObjectDisposedException) { /* It ended on its own meanwhile. */ }
+    }
+
     internal Task Finish()
     {
         lock (Gate)

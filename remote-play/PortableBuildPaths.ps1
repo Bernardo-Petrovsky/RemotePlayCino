@@ -37,6 +37,17 @@ function Get-MissingPortableDependencies {
     }
 }
 
+# After a successful replacement, a signature belongs only to the bytes it signed.
+function Move-ObsoletePortableSignature {
+    param([string]$Signature, [string]$PreviousHash, [string]$NewHash, [string]$WorkRoot)
+    if ($PreviousHash -ieq $NewHash -or !(Test-Path -LiteralPath $Signature -PathType Leaf)) { return }
+    if ((Get-Item -LiteralPath $Signature -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'La firma es un enlace. Revisa la entrega antes de reemplazarla.'
+    }
+    $archive = Join-Path $WorkRoot ('anterior-' + [guid]::NewGuid().ToString('N') + '.sig')
+    [IO.File]::Move($Signature, $archive)
+}
+
 function Resolve-PortableDependenciesDirectory {
     param([Parameter(Mandatory=$true)][string]$DistRoot, [string]$PreferredDirectory = '')
     $candidates = @()

@@ -11,6 +11,7 @@ internal sealed partial class RemotePlayForm
     private readonly CancellationTokenSource publicAddressStop = new();
     private bool findingPublicAddress;
     private string? detectedPublicAddress;
+    private string? lastPublicAddress;
 
     private void ConfigurePublicAddress()
     {
@@ -52,6 +53,12 @@ internal sealed partial class RemotePlayForm
             string address = (await PublicAddress.FindAsync(publicAddressStop.Token)).ToString();
             if (closing || IsDisposed)
                 return;
+            if (lastPublicAddress is not null && lastPublicAddress != address)
+            {
+                copyFeedback.Text = "Tu IP para Internet cambió. Envía la nueva a los invitados.";
+                copyFeedback.Visible = true;
+            }
+            lastPublicAddress = address;
             detectedPublicAddress = address;
             publicAddress.Text = address;
             copyPublicAddress.Enabled = true;

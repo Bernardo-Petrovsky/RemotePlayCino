@@ -52,4 +52,11 @@ Assert-Equal (Resolve-PortableOutputDirectory $dist '0.16.0') (Join-Path $dist '
 $flat = Join-Path $root 'dependencias planas'
 New-Dependencies $flat
 Assert-Equal (Resolve-PortableDependenciesDirectory $flat) $flat 'Admite dependencias directamente en dist'
+$sig = Join-Path $root 'RemotePlayCino.exe.sig'
+[IO.File]::WriteAllText($sig, 'signature fixture')
+Move-ObsoletePortableSignature -Signature $sig -PreviousHash 'abc' -NewHash 'ABC' -WorkRoot $root
+Assert-Equal (Test-Path -LiteralPath $sig) $true 'Conserva firma si no cambia el EXE'
+Move-ObsoletePortableSignature -Signature $sig -PreviousHash 'abc' -NewHash 'def' -WorkRoot $root
+Assert-Equal (Test-Path -LiteralPath $sig) $false 'El EXE distinto no hereda la firma'
+Assert-Equal (Get-ChildItem -LiteralPath $root -Filter 'anterior-*.sig').Count 1 'Aparta solo la firma anterior'
 Write-Output ("Checks=$checks; WorkDirectory=$root")

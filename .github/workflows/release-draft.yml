@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RUN_ID" =~ ^[0-9]+$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid input.'; exit 1; }
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo 'Invalid input.'; exit 1; }
           run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
           jq -e --arg repo "$GH_REPO" '.conclusion == "success" and .head_branch == "main" and .event == "push"
             and .path == ".github/workflows/windows-build.yml" and .head_repository.full_name == $repo' <<<"$run" >/dev/null \

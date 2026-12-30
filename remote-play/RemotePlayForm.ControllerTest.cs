@@ -124,7 +124,19 @@ internal sealed partial class RemotePlayForm
         deadLeft.ValueChanged += (_, _) => ApplyDeadZone();
         deadRight.ValueChanged += (_, _) => ApplyDeadZone();
         deadTriggers.ValueChanged += (_, _) => ApplyDeadZone();
-        controllerSettingsButton.Click += (_, _) => OpenControllerSettings();
+        controllerSettingsButton.Click += (_, _) =>
+        {
+            if (clientPad.SelectedItem is not ControllerChoice { Device: KeyboardPad })
+            {
+                OpenControllerSettings();
+                return;
+            }
+            using var editor = new KeyboardEditor(keyboardPad.Bindings);
+            if (editor.ShowDialog(this) != DialogResult.OK) return;
+            keyboardPad.Configure(editor.Map);
+            RefreshControllerHint();
+            settingsFeedback.Text = "Pulsa Guardar cambios para conservar las teclas.";
+        };
         refreshDevices.Click += (_, _) => RefreshDetectedDevices();
         rumbleTest.Click += async (_, _) => await RunRumbleTestAsync();
         calibrateGyro.Click += async (_, _) => await CalibrateGyroAsync();

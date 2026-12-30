@@ -41,6 +41,7 @@ internal sealed partial class RemotePlayForm
             ClientPad = string.IsNullOrEmpty(controllerKey) ? 0 : 1,
             ClientControllerKey = controllerKey ?? "",
             ClientControllerName = controllerName,
+            ClientKeyboardMap = keyboardPad.Bindings.Export(),
             ClientNintendoLetters = nintendoLetters.Checked,
             ClientDeadZoneLeft = deadLeft.Value,
             ClientDeadZoneRight = deadRight.Value,

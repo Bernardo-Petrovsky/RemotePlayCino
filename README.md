@@ -2,9 +2,15 @@
 
 Portable screen, audio and gamepad sharing for Windows, with access controlled by the host.
 
-**[RemotePlayCino 0.16.3](docs/release-0.16.3.md)** supports eight guests with Xbox 360 virtual controllers. XInput exposes four slots. NextSync 1.2.3 can read additional controllers via XUSB and receive motion and identity by ViGEm device. Use one input path per player to avoid duplicates with other applications.
+**[RemotePlayCino 0.16.3.2](docs/release-0.16.3.2.md)** supports eight guests with Xbox 360 virtual controllers. XInput exposes four slots. NextSync 1.2.3 can read additional controllers via XUSB and receive motion and identity by ViGEm device. Use one input path per player to avoid duplicates with other applications.
 
 RemotePlayCino captures a Windows display, encodes video locally and sends it directly to invited guests over QUIC. Guests can send gamepad, keyboard and mouse input when the host permits it. Connections use an access code, and the host can require manual admission and manage each guest's input permissions.
+
+## Guest keyboard as a gamepad
+
+Select **Mando local → Teclado como mando** and click the video to play. Only gamepad permission is required. The viewer sends gamepad state and suppresses remote typing in this mode. Losing focus releases all controls.
+
+Open **Ajustar botones…** to remap all 24 actions. Choosing an occupied key swaps the assignments. Click **Aplicar** and then **Guardar cambios** to keep the layout across sessions. See the [default keys](docs/release-0.16.3.2.md).
 
 ## Download and use
 

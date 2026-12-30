@@ -511,7 +511,7 @@ internal sealed partial class RemotePlayForm
         devices.Controls.Add(StatusLine(new Label
         {
             AutoSize = true,
-            Text = "Haz clic en la imagen del visor para enviar teclado. Con 127.0.0.1, el audio y el mouse actúan sobre este mismo equipo."
+            Text = "Con «Teclado como mando» las teclas no escriben en el PC remoto. Con 127.0.0.1, el audio y el mouse actúan sobre este mismo equipo."
         }, devices, Muted));
         preferences.Controls.Add(devices);
         page.Controls.Add(preferences, 1, 0);
@@ -627,6 +627,7 @@ internal sealed partial class RemotePlayForm
         internal ViewerForm(VideoSurface surface, ClientAudioLevel audioLevel)
         {
             this.surface = surface;
+            Deactivate += (_, _) => surface.ResetKeyboardPad();
             Text = AppBrand.Name;
             AppBrand.ApplyIcon(this);
             BackColor = Color.Black;
@@ -997,14 +998,34 @@ internal sealed partial class RemotePlayForm
         });
     }
 
-    private sealed class VideoSurface : Control
+    internal sealed class VideoSurface : Control
     {
         private VideoFrame? frame;
         private bool unpainted;
         private string placeholder = "Conecta con el anfitrión para ver su pantalla";
         internal Size? FrameSize => frame?.Size;
         internal Action<byte[]>? InputSink;
-        internal volatile GuestDevices DesktopDevices;
+        private volatile GuestDevices grantedDevices;
+        private KeyboardPad? keyboardPad;
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        internal GuestDevices DesktopDevices
+        {
+            get => keyboardPad is null ? grantedDevices : grantedDevices & ~GuestDevices.Keyboard;
+            set => grantedDevices = value;
+        }
+
+        internal void ResetKeyboardPad() => keyboardPad?.Reset();
+
+        internal void SetKeyboardPad(KeyboardPad? pad)
+        {
+            if (ReferenceEquals(keyboardPad, pad)) return;
+            ResetKeyboardPad();
+            if (CaptureKeyboard) Emit(InputFeed.Packet(InputFeed.ReleaseAll));
+            keyboardPad = pad;
+            if (pad is not null) RemoveHook();
+            else if (Focused) InstallHook();
+        }
+
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         internal bool CaptureInput
         {
@@ -1035,6 +1056,7 @@ internal sealed partial class RemotePlayForm
 
         internal void SetFrame(VideoFrame? next)
         {
+            if (next is null) ResetKeyboardPad();
             frame?.Dispose();
             frame = next;
             unpainted = next is not null;
@@ -1224,7 +1246,7 @@ internal sealed partial class RemotePlayForm
 
         private void InstallHook()
         {
-            if (hookHandle != IntPtr.Zero)
+            if (hookHandle != IntPtr.Zero || keyboardPad is not null)
                 return;
             hookHandle = SetWindowsHookEx(13, hookProc, GetModuleHandle(null), 0);
         }
@@ -1268,7 +1290,8 @@ internal sealed partial class RemotePlayForm
             InstallHook();
         }
 
-        protected override bool IsInputKey(Keys keyData) => CaptureKeyboard || base.IsInputKey(keyData);
+        protected override bool IsInputKey(Keys keyData) => CaptureKeyboard ||
+            (keyboardPad is not null && keyboardPad.Maps(keyData & Keys.KeyCode)) || base.IsInputKey(keyData);
 
         private static bool IsExtended(Keys key) => key is Keys.Up or Keys.Down or Keys.Left or Keys.Right
             or Keys.Insert or Keys.Delete or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown
@@ -1276,6 +1299,13 @@ internal sealed partial class RemotePlayForm
 
         private bool EmitKey(KeyEventArgs e, bool up)
         {
+            if (keyboardPad is not null)
+            {
+                if (!Focused || frame is null || InputFeed.IsOwnInputMessage ||
+                    (!up && (e.Alt || e.Control)) || !keyboardPad.Set(e.KeyCode, !up)) return false;
+                e.Handled = e.SuppressKeyPress = true;
+                return true;
+            }
             if (!CaptureKeyboard || e.KeyCode == Keys.None || InputFeed.IsOwnInputMessage)
                 return false;
             byte flags = (byte)((up ? 1 : 0) | (IsExtended(e.KeyCode) ? 2 : 0));
@@ -1298,6 +1328,7 @@ internal sealed partial class RemotePlayForm
 
         protected override void OnLostFocus(EventArgs e)
         {
+            ResetKeyboardPad();
             base.OnLostFocus(e);
             RemoveHook();
             if (CaptureInput)
@@ -1306,6 +1337,7 @@ internal sealed partial class RemotePlayForm
 
         protected override void Dispose(bool disposing)
         {
+            ResetKeyboardPad();
             RemoveHook();
             if (disposing)
                 frame?.Dispose();

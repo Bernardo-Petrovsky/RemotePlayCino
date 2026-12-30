@@ -6,6 +6,7 @@ internal sealed partial class RemotePlayForm
     { public override string ToString() => Name; }
     private readonly CheckBox nintendoLetters = new() { Text = "Usar letras Nintendo", AutoSize = true };
     private readonly Label controllerHint = new() { AutoSize = true };
+    private readonly KeyboardPad keyboardPad = new();
     private ControllerInput? controllers;
     private string? controllerKey;
     private string controllerName = "Mando guardado";
@@ -15,6 +16,7 @@ internal sealed partial class RemotePlayForm
 
     private void InitializeControllers(AppSettings? settings)
     {
+        keyboardPad.Configure(new KeyboardBindings(settings?.ClientKeyboardMap));
         controllerKey = settings?.ClientControllerKey;
         if (controllerKey is null && settings?.ClientPad == 0) controllerKey = "";
         controllerName = GuestSession.CleanName(settings?.ClientControllerName);
@@ -51,7 +53,7 @@ internal sealed partial class RemotePlayForm
             controllerKey = chosen.Key;
             controllerName = chosen.Name;
         }
-        var choices = new List<ControllerChoice> { new("", "Sin mando", null) };
+        var choices = new List<ControllerChoice> { new("", "Sin mando", null), new(keyboardPad.Key, keyboardPad.Name, keyboardPad) };
         var names = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (ControllerDevice device in current.Devices)
         {
@@ -79,6 +81,12 @@ internal sealed partial class RemotePlayForm
 
     private void RefreshControllerHint()
     {
+        var pad = (clientPad.SelectedItem as ControllerChoice)?.Device as KeyboardPad;
+        video.SetKeyboardPad(pad);
+        clientInput.Text = pad is null ? "Enviar mi mouse y teclado" : "Enviar mi mouse";
+        controllerSettingsButton.Text = pad is null ? "Ajustes del mando…" : "Ajustar botones…";
+        controllerSettingsButton.AccessibleName = controllerSettingsButton.Text;
+        if (pad is not null) { controllerHint.Text = pad.Guide; return; }
         if (controllers?.Current.Error is { } error) { controllerHint.Text = error; return; }
         if (clientPad.SelectedItem is ControllerChoice { Device: NextSyncIdentity.NamedPad })
         {
@@ -135,6 +143,7 @@ internal sealed partial class RemotePlayForm
             settingsWindow?.Dispose();
             viewer?.Dispose();
             video.Dispose();
+            keyboardPad.Dispose();
             controllers?.Dispose();
         }
         base.Dispose(disposing);
